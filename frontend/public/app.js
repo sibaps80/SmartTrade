@@ -85,7 +85,7 @@ async function dashboard() {
   <div class="grid g2">
     <div class="card"><h3>Footprint · bid × ask (aggressor volume) · day volume profile</h3>
       <div class="row" style="margin-bottom:10px;max-width:260px"><div><label>Chart</label><select id="cu">${['NIFTY', 'BANKNIFTY', 'SENSEX', 'CRUDEOIL'].map(u => `<option>${u}</option>`).join('')}</select></div></div>
-      ${fpControls()}<canvas id="fp" height="520"></canvas>
+      ${fpControls(true)}<canvas id="fp" height="520"></canvas>
       <div class="hint mono" id="vp"></div>
       <h3 style="margin-top:16px">Auction strategy alerts · all four markets, checked in the background (no orders placed)</h3><div id="sig" class="hint" style="overflow:auto;max-height:240px">No signal yet today.</div>
       <div class="hint" id="halt"></div></div>
@@ -135,8 +135,18 @@ async function loadChart() {
   if (state.me.demo) return;
   try {
     state.sigs = await api('/signals');
-    const c = state.sigs[state.chartU], day = new Date(Date.now() + 19800000).toISOString().slice(0, 10);  // IST date
-    state.chart = c ? { row: c.row, bars: (await api(`/history/bars?security_id=${c.security_id}&day=${day}&tf=${state.settings.timeframe_sec}&row=${c.row}`)).bars } : null;
+    const c = state.sigs[state.chartU], today = new Date(Date.now() + 19800000).toISOString().slice(0, 10);  // IST date
+    if (c) {  // the latest two recorded days, so the chart is never empty after the close; older bars are cached
+      if (!state.days || Date.now() - state.daysAt > 60000) { state.days = await api('/history/days'); state.daysAt = Date.now(); }
+      const mine = state.days.filter(d => d.underlying === state.chartU).sort((a, b) => (a.day < b.day ? 1 : -1)).slice(0, 2).reverse();
+      state.dayBars ||= {}; let bars = [];
+      for (const d of mine) {
+        const k = `${d.security_id}|${d.day}|${state.settings.timeframe_sec}|${c.row}`;
+        if (d.day === today || !state.dayBars[k]) state.dayBars[k] = (await api(`/history/bars?security_id=${d.security_id}&day=${d.day}&tf=${state.settings.timeframe_sec}&row=${c.row}`)).bars.map(b => ({ ...b, day: d.day }));
+        bars = bars.concat(state.dayBars[k]);
+      }
+      state.chart = { row: c.row, bars };
+    } else state.chart = null;
     const all = Object.entries(state.sigs).flatMap(([u, v]) => v.signals.map(x => ({ ...x, u }))).sort((a, b) => a.t - b.t).slice(-15);
     if ($('#sig') && all.length) $('#sig').innerHTML = signalRows(all);
     drawFootprint();
@@ -276,17 +286,33 @@ function drawFootprint() {
     const bars = [...state.bars]; if (state.tick?.bar) bars.push(state.tick.bar);
     return renderFootprint(cv, bars, state.settings.row_size, state.tick?.pos, null, 'Start the engine to see simulated footprint bars');
   }
-  const c = state.chart, bars = c ? [...c.bars] : [], step = c ? c.row : state.settings.row_size;
-  const prof = volumeProfile(bars, step);
-  if ($('#vp')) $('#vp').textContent = prof ? `${state.chartU} today: ${profileText(prof)}` : '';
+  const c = state.chart, step = c ? c.row : state.settings.row_size;
+  const all = c ? c.bars : [], off = fpOff = Math.max(0, Math.min(fpOff, all.length - 3));
+  const bars = all.slice(0, all.length - off), last = bars.length ? bars[bars.length - 1].day : null;
+  const prof = volumeProfile(bars.filter(b => b.day === last), step);
+  if ($('#vp')) $('#vp').textContent = prof ? `${state.chartU} ${last === new Date(Date.now() + 19800000).toISOString().slice(0, 10) ? 'today' : last}: ${profileText(prof)}${off ? ` · looking back ${off} candles` : ''}` : '';
   renderFootprint(cv, bars, step, state.settings.underlying === state.chartU ? state.tick?.pos : null, prof,
-    c ? 'No trades recorded yet today for this market (see History → Recorder).' : 'Nothing recorded yet: log in with Dhan so the recorder can start.');
+    c ? 'No trades recorded yet for this market (see History → Recorder).' : 'Nothing recorded yet: log in with Dhan so the recorder can start.');
 }
 /* View of the footprint: how many candles are shown (0 = fit the width) and whether the price axis is stretched to include the whole value area */
+var fpOff = 0;  // candles hidden at the right end while looking back in time
 let fpView = JSON.parse(localStorage.fpView || '{"n":0,"full":false}');
 const fpCount = (bw, len = Infinity) => Math.min(len, fpView.n || Math.max(3, Math.floor(bw / 110)));
-const fpControls = () => `<div class="row" style="margin-bottom:10px"><button class="btn sm sec" data-z="in">+ Zoom in</button><button class="btn sm sec" data-z="out">− Zoom out</button><button class="btn sm sec" data-z="auto">Fit candles</button><button class="btn sm sec" data-z="full">${fpView.full ? 'Fit price to candles' : 'Show full value area'}</button></div>`;
+const fpControls = (scroll) => `<div class="row" style="margin-bottom:10px">${scroll ? '<button class="btn sm sec" data-s="-1">◀ Older</button><button class="btn sm sec" data-s="1">Newer ▶</button><button class="btn sm sec" data-s="0">Latest</button>' : ''}<button class="btn sm sec" data-z="in">+ Zoom in</button><button class="btn sm sec" data-z="out">− Zoom out</button><button class="btn sm sec" data-z="auto">Fit candles</button><button class="btn sm sec" data-z="full">${fpView.full ? 'Fit price to candles' : 'Show full value area'}</button></div>`;
 function wireFp(redraw) {
+  document.querySelectorAll('[data-s]').forEach(b => b.onclick = () => {
+    const cv = $('#fp'), page = Math.max(1, Math.floor((fpView.n || Math.max(3, Math.floor((cv.clientWidth - 90) / 110))) / 2)), d = +b.dataset.s;
+    fpOff = d === 0 ? 0 : Math.max(0, fpOff - d * page); redraw();
+  });
+  const cv0 = $('#fp');  // mouse wheel or drag to scroll through the past
+  if (cv0 && $('[data-s]')) {
+    const step = () => Math.max(1, Math.round(cv0.clientWidth / (fpView.n || Math.max(3, Math.floor((cv0.clientWidth - 90) / 110))) ));
+    cv0.onwheel = e => { e.preventDefault(); const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY; fpOff = Math.max(0, fpOff + (d > 0 ? -1 : 1)); redraw(); };
+    let x0 = null, o0 = 0;
+    cv0.onmousedown = e => { x0 = e.clientX; o0 = fpOff; };
+    window.addEventListener('mouseup', () => { x0 = null; });
+    cv0.onmousemove = e => { if (x0 == null) return; fpOff = Math.max(0, o0 + Math.round((e.clientX - x0) / step())); redraw(); };
+  }
   document.querySelectorAll('[data-z]').forEach(b => b.onclick = () => {
     const cv = $('#fp') || $('#hfp'), cur = fpView.n || Math.max(3, Math.floor((cv.clientWidth - 90) / 110)), z = b.dataset.z;
     if (z === 'in') fpView.n = Math.max(3, Math.round(cur * 0.7));
@@ -315,6 +341,7 @@ function renderFootprint(cv, bars, step, pos, prof, emptyText) {
   g.font = '11px ui-monospace,Menlo,monospace'; g.textBaseline = 'middle';
   vis.forEach((b, i) => {
     const x = i * cw, agg = {};
+    if (i && b.day && vis[i - 1].day && b.day !== vis[i - 1].day) { g.save(); g.strokeStyle = '#98a2b3'; g.setLineDash([4, 4]); g.beginPath(); g.moveTo(x, 0); g.lineTo(x, H); g.stroke(); g.restore(); g.fillStyle = '#667085'; g.textAlign = 'left'; g.fillText(b.day, x + 4, 8); }
     for (const [p, [sv, bv]] of Object.entries(b.levels)) { const r = rowOf(+p); (agg[r] ||= [0, 0]); agg[r][0] += sv; agg[r][1] += bv; }
     const maxv = Math.max(1, ...Object.values(agg).map(v => v[0] + v[1]));
     const buyI = new Set(b.buy_imb.map(p => rowOf(p))), sellI = new Set(b.sell_imb.map(p => rowOf(p)));
