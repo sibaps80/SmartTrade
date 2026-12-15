@@ -58,45 +58,16 @@ function loginView() {
 
 /* ---------------- shell ---------------- */
 function shell(h) {
-  const tab = h.startsWith('#/backtest') ? 'backtest' : h.startsWith('#/history') ? 'history' : h.startsWith('#/settings') ? 'settings' : 'dashboard';
+  const tab = h.startsWith('#/backtest') ? 'backtest' : h.startsWith('#/settings') ? 'settings' : 'dashboard';
   const paper = state.settings.paper;
   app.innerHTML = `<nav><b>Smart Trader</b>
     <a href="#/dashboard" class="${tab === 'dashboard' ? 'on' : ''}">Orderflow</a>
-    <a href="#/history" class="${tab === 'history' ? 'on' : ''}">History</a>
     <a href="#/backtest" class="${tab === 'backtest' ? 'on' : ''}">Backtest</a>
     <a href="#/settings" class="${tab === 'settings' ? 'on' : ''}">Settings</a><span class="sp"></span>
     <span class="pill ${paper ? 'paper' : 'live'}">${paper ? 'PAPER' : 'LIVE'}</span>
     <a id="out">Log out</a></nav><main id="main"></main>`;
   $('#out').onclick = async () => { await api('/auth/logout', 'POST'); location.hash = '#/login'; };
-  ({ dashboard, history: historyView, backtest, settings: settingsView })[tab]();
-}
-
-/* ---------------- dashboard ---------------- */
-async function dashboard() {
-  const s = state.settings, m = $('#main');
-  m.innerHTML = `
-  ${state.me.demo ? '<div class="warn">Demo mode: simulated ticks at accelerated clock. Paper trading only.</div>' : ''}
-  <div class="grid g4" style="margin-bottom:16px">
-    <div class="card"><h3>Last price</h3><div class="kpi mono" id="k-px">–</div></div>
-    <div class="card"><h3>P&L (realized / open)</h3><div class="kpi mono" id="k-pnl">–</div></div>
-    <div class="card"><h3>Position</h3><div class="kpi mono" id="k-pos">Flat</div></div>
-    <div class="card"><h3>Depth ratio (bid/ask)</h3><div class="kpi mono" id="k-dr">–</div></div>
-  </div>
-  <div>
-    <div class="card"><h3>Footprint · bid × ask (aggressor volume) · day volume profile</h3>
-      <div class="row" style="margin-bottom:10px;max-width:260px"><div><label>Chart</label><select id="cu">${['NIFTY', 'BANKNIFTY', 'SENSEX', 'CRUDEOIL'].map(u => `<option>${u}</option>`).join('')}</select></div></div>
-      ${fpControls(true)}<canvas id="fp" height="520"></canvas>
-      <div class="hint mono" id="vp"></div>
-      <h3 style="margin-top:16px">Auction strategy alerts · all four markets, checked in the background (no orders placed)</h3><div id="sig" class="hint" style="overflow:auto;max-height:240px">No signal yet today.</div>
-      <div class="hint" id="halt"></div></div>
-  </div>`;
-  const st = await api('/engine/status');
-  if (st.bars) { state.bars = st.bars; state.log = st.log || []; }
-  connectWs();
-  state.chartU = localStorage.chartU || s.underlying; $('#cu').value = state.chartU;
-  wireFp(drawFootprint);
-  $('#cu').onchange = () => { state.chartU = localStorage.chartU = $('#cu').value; state.chart = null; drawFootprint(); loadChart(); };
-  renderLog(); drawFootprint(); loadChart();
+  ({ dashboard: historyView, backtest, settings: settingsView })[tab]();
 }
 
 /* ---------------- settings: engine, strategy settings, order log ---------------- */
@@ -137,32 +108,6 @@ async function settingsView() {
   connectWs(); renderLog();
 }
 
-/* The chart comes from the recorded trades of the chosen market; alerts come from the server's background scan of all four. */
-async function loadChart() {
-  if (!$('#fp')) return;
-  if ($('#eng')) { try { const st = await api('/engine/status'); if (!state.status?.running || !st.running || st.stopped_today !== state.status.stopped_today) renderStatus({ ticks: state.status?.ticks || 0, ...st }); } catch { /* try again later */ } }
-  if (state.me.demo) return;
-  try {
-    state.sigs = await api('/signals');
-    const c = state.sigs[state.chartU], today = new Date(Date.now() + 19800000).toISOString().slice(0, 10);  // IST date
-    if (c) {  // the latest two recorded days, so the chart is never empty after the close; older bars are cached
-      if (!state.days || Date.now() - state.daysAt > 60000) { state.days = await api('/history/days'); state.daysAt = Date.now(); }
-      const mine = state.days.filter(d => d.underlying === state.chartU).sort((a, b) => (a.day < b.day ? 1 : -1)).slice(0, 2).reverse();
-      state.dayBars ||= {}; let bars = [];
-      for (const d of mine) {
-        const k = `${d.security_id}|${d.day}|${state.settings.timeframe_sec}|${c.row}`;
-        if (d.day === today || !state.dayBars[k]) state.dayBars[k] = (await api(`/history/bars?security_id=${d.security_id}&day=${d.day}&tf=${state.settings.timeframe_sec}&row=${c.row}`)).bars.map(b => ({ ...b, day: d.day }));
-        bars = bars.concat(state.dayBars[k]);
-      }
-      state.chart = { row: c.row, bars };
-    } else state.chart = null;
-    const all = Object.entries(state.sigs).flatMap(([u, v]) => v.signals.map(x => ({ ...x, u }))).sort((a, b) => a.t - b.t).slice(-15);
-    if ($('#sig') && all.length) $('#sig').innerHTML = signalRows(all);
-    drawFootprint();
-  } catch { /* keep what is on screen */ }
-}
-setInterval(loadChart, 5000);
-
 async function verifyData() {
   const el = $('#ver'); el.textContent = 'Comparing with Dhan candles…';
   try {
@@ -172,7 +117,7 @@ async function verifyData() {
   } catch (e) { el.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
 }
 
-async function act(p) { try { $('#serr').textContent = ''; renderStatus({ ticks: 0, ...await api(p, 'POST') }); drawFootprint(); } catch (e) { $('#serr').textContent = e.message; } }
+async function act(p) { try { $('#serr').textContent = ''; renderStatus({ ticks: 0, ...await api(p, 'POST') }); } catch (e) { $('#serr').textContent = e.message; } }
 function renderStatus(st) {
   state.status = st;
   const e = $('#eng'); if (!e) return;
@@ -223,22 +168,11 @@ function connectWs() {
   ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/live');
   ws.onmessage = e => {
     const m = JSON.parse(e.data);
-    if (m.type === 'tick') { state.tick = m; paintKpis(); if ($('#ticks')) $('#ticks').textContent = ++state.status.ticks; if (!raf) raf = requestAnimationFrame(() => { raf = 0; drawFootprint(); }); }
+    if (m.type === 'tick') { if ($('#ticks')) $('#ticks').textContent = ++state.status.ticks; }
     else if (m.type === 'feed') renderStatus({ ...state.status, feed: m.feed, ticks: m.ticks });
-    else if (m.type === 'bar') { state.bars.push(m.bar); state.bars = state.bars.slice(-30); state.ctx = m.ctx; }
     else if (m.type === 'event') { state.log.push(m); state.log = state.log.slice(-60); renderLog(); }
   };
-  ws.onclose = () => { ws = null; if (location.hash.startsWith('#/dash') || location.hash.startsWith('#/settings') || location.hash === '') setTimeout(connectWs, 2000); };
-}
-let raf = 0;
-
-function paintKpis() {
-  const t = state.tick; if (!t || !$('#k-px')) return;
-  $('#k-px').textContent = fmt(t.price);
-  const p = t.pnl; $('#k-pnl').innerHTML = `<span class="${p.realized >= 0 ? 'buy' : 'sell'}">${fmt(p.realized, 0)}</span> / <span class="${p.unrealized >= 0 ? 'buy' : 'sell'}">${fmt(p.unrealized, 0)}</span>`;
-  $('#k-pos').textContent = t.pos ? `${t.pos.side > 0 ? 'LONG' : 'SHORT'} ${t.pos.qty} @ ${fmt(t.pos.entry)}` : 'Flat';
-  $('#k-dr').textContent = fmt(t.depth_ratio, 2);
-  $('#halt').innerHTML = t.halted ? `<span class="sell">HALTED: ${esc(t.halted)}</span>` : '';
+  ws.onclose = () => { ws = null; if (location.hash.startsWith('#/settings')) setTimeout(connectWs, 2000); };
 }
 
 function renderLog() {
@@ -288,32 +222,17 @@ function drawProfile(g, p, step, yOf, right, width, lineFrom, maxY) {
   }
 }
 
-/* Footprint renderer: last N bars (+ forming bar), price rows, "sell x buy" cells */
-function drawFootprint() {
-  const cv = $('#fp'); if (!cv) return;
-  if (state.me.demo) {  // simulated feed: no recorded data, draw the engine's own bars
-    const bars = [...state.bars]; if (state.tick?.bar) bars.push(state.tick.bar);
-    return renderFootprint(cv, bars, state.settings.row_size, state.tick?.pos, null, 'Start the engine to see simulated footprint bars');
-  }
-  const c = state.chart, step = c ? c.row : state.settings.row_size;
-  const all = c ? c.bars : [], off = fpOff = Math.max(0, Math.min(fpOff, all.length - 3));
-  const bars = all.slice(0, all.length - off), last = bars.length ? bars[bars.length - 1].day : null;
-  const prof = volumeProfile(bars.filter(b => b.day === last), step);
-  if ($('#vp')) $('#vp').textContent = prof ? `${state.chartU} ${last === new Date(Date.now() + 19800000).toISOString().slice(0, 10) ? 'today' : last}: ${profileText(prof)}${off ? ` · looking back ${off} candles` : ''}` : '';
-  renderFootprint(cv, bars, step, state.settings.underlying === state.chartU ? state.tick?.pos : null, prof,
-    c ? 'No trades recorded yet for this market (see History → Recorder).' : 'Nothing recorded yet: log in with Dhan so the recorder can start.');
-}
 /* View of the footprint: how many candles are shown (0 = fit the width) and whether the price axis is stretched to include the whole value area */
-var fpOff = 0;  // candles hidden at the right end while looking back in time
+var fpOff = 0;  // candles hidden at the right end while looking back in time (0 = follow the latest candle)
 let fpView = JSON.parse(localStorage.fpView || '{"n":0,"full":false}');
 const fpCount = (bw, len = Infinity) => Math.min(len, fpView.n || Math.max(3, Math.floor(bw / 110)));
 const fpControls = (scroll) => `<div class="row" style="margin-bottom:10px">${scroll ? '<button class="btn sm sec" data-s="-1">◀ Older</button><button class="btn sm sec" data-s="1">Newer ▶</button><button class="btn sm sec" data-s="0">Latest</button>' : ''}<button class="btn sm sec" data-z="in">+ Zoom in</button><button class="btn sm sec" data-z="out">− Zoom out</button><button class="btn sm sec" data-z="auto">Fit candles</button><button class="btn sm sec" data-z="full">${fpView.full ? 'Fit price to candles' : 'Show full value area'}</button></div>`;
 function wireFp(redraw) {
   document.querySelectorAll('[data-s]').forEach(b => b.onclick = () => {
-    const cv = $('#fp'), page = Math.max(1, Math.floor((fpView.n || Math.max(3, Math.floor((cv.clientWidth - 90) / 110))) / 2)), d = +b.dataset.s;
+    const cv = $('#hfp'), page = Math.max(1, Math.floor((fpView.n || Math.max(3, Math.floor((cv.clientWidth - 90) / 110))) / 2)), d = +b.dataset.s;
     fpOff = d === 0 ? 0 : Math.max(0, fpOff - d * page); redraw();
   });
-  const cv0 = $('#fp');  // mouse wheel or drag to scroll through the past
+  const cv0 = $('#hfp');  // mouse wheel or drag to scroll through the past
   if (cv0 && $('[data-s]')) {
     const step = () => Math.max(1, Math.round(cv0.clientWidth / (fpView.n || Math.max(3, Math.floor((cv0.clientWidth - 90) / 110))) ));
     cv0.onwheel = e => { e.preventDefault(); const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY; fpOff = Math.max(0, fpOff + (d > 0 ? -1 : 1)); redraw(); };
@@ -323,7 +242,7 @@ function wireFp(redraw) {
     cv0.onmousemove = e => { if (x0 == null) return; fpOff = Math.max(0, o0 + Math.round((e.clientX - x0) / step())); redraw(); };
   }
   document.querySelectorAll('[data-z]').forEach(b => b.onclick = () => {
-    const cv = $('#fp') || $('#hfp'), cur = fpView.n || Math.max(3, Math.floor((cv.clientWidth - 90) / 110)), z = b.dataset.z;
+    const cv = $('#hfp'), cur = fpView.n || Math.max(3, Math.floor((cv.clientWidth - 90) / 110)), z = b.dataset.z;
     if (z === 'in') fpView.n = Math.max(3, Math.round(cur * 0.7));
     else if (z === 'out') fpView.n = Math.min(80, Math.round(cur * 1.4) + 1);
     else if (z === 'auto') fpView.n = 0;
@@ -382,7 +301,7 @@ function renderFootprint(cv, bars, step, pos, prof, emptyText) {
     g.strokeStyle = col; g.setLineDash([5, 4]); g.beginPath(); g.moveTo(0, y); g.lineTo(W - ax, y); g.stroke(); g.setLineDash([]); g.fillStyle = col; g.fillText(lbl, W - ax - 4, y - 6);
   }
 }
-window.addEventListener('resize', () => { $('#fp') && drawFootprint(); $('#hc') && drawHistory(); });
+window.addEventListener('resize', () => { $('#hc') && drawHistory(); });
 
 /* ---------------- recorded history ---------------- */
 let hist = { days: [], bars: [], end: 0, row: 10 };
@@ -391,30 +310,35 @@ const defaultRow = u => ({ NIFTY: 10, BANKNIFTY: 10, SENSEX: 20, CRUDEOIL: 2 })[
 
 async function historyView() {
   $('#main').innerHTML = `
-  <div class="card" style="margin-bottom:16px"><h3>Recorder</h3><div id="rec" class="hint">…</div></div>
   <div class="card" style="margin-bottom:16px">
-    <div class="row"><div><label>Underlying</label><select id="hu">${['NIFTY', 'BANKNIFTY', 'SENSEX', 'CRUDEOIL'].map(u => `<option>${u}</option>`).join('')}</select></div>
+    <div class="row"><div><label>Market</label><select id="hu">${['NIFTY', 'BANKNIFTY', 'SENSEX', 'CRUDEOIL'].map(u => `<option>${u}</option>`).join('')}</select></div>
     <div><label>Day</label><select id="hd"></select></div>
     <div><label>Timeframe</label><select id="htf">${[60, 180, 300, 900].map(v => `<option value="${v}" ${v === 300 ? 'selected' : ''}>${v / 60}m</option>`).join('')}</select></div>
     <div><label>Row size (pts)</label><input id="hrow" type="number" min="0.05" step="1" value="10"></div>
     <div><button class="btn sm" id="hgo">Reload</button></div></div>
     <div class="hint" id="hsum"></div><div class="err" id="herr"></div></div>
-  <div class="card" style="margin-bottom:16px"><h3>Price (OHLC), volume and volume profile · click a candle to see the day up to that point</h3><canvas id="hc" height="300"></canvas><div class="hint mono" id="hvp"></div><div class="hint mono" id="hinfo"></div></div>
-  <div class="card" style="margin-bottom:16px"><h3>Auction strategy signals for this day</h3><div class="hint" id="hsig"></div></div>
-  <div class="card"><h3>Footprint · bid × ask</h3>${fpControls()}<canvas id="hfp" height="520"></canvas></div>`;
+  <div class="card" style="margin-bottom:16px"><h3>Footprint · bid × ask (aggressor volume) · volume profile</h3>${fpControls(true)}<canvas id="hfp" height="540"></canvas><div class="hint mono" id="hvp"></div></div>
+  <div class="card" style="margin-bottom:16px"><h3>Price (OHLC), volume and volume profile · click a candle to move the footprint there</h3><canvas id="hc" height="300"></canvas><div class="hint mono" id="hinfo"></div></div>
+  <div class="card" style="margin-bottom:16px"><h3>Auction strategy signals for this day</h3><div class="hint" id="hsig"></div>
+    <h3 style="margin-top:16px">Alerts · all four markets, checked in the background (no orders placed)</h3><div id="sig" class="hint" style="overflow:auto;max-height:240px">No signal yet today.</div></div>
+  <div class="card"><h3>Recorder</h3><div id="rec" class="hint">…</div></div>`;
   wireFp(drawHistory);
   const fillDays = () => {
     const rows = hist.days.filter(d => d.underlying === $('#hu').value);
+    const keep = $('#hd').value;
     $('#hd').innerHTML = rows.map(d => `<option value="${d.day}">${d.day} · ${esc(d.symbol)}</option>`).join('');
-    $('#hrow').value = defaultRow($('#hu').value);
+    if (rows.some(d => d.day === keep)) $('#hd').value = keep;
+    if (!keep) $('#hrow').value = defaultRow($('#hu').value);
   };
-  $('#hu').onchange = () => { fillDays(); loadHistory(); };
+  $('#hu').value = localStorage.chartU || 'NIFTY';
+  hist.fillDays = fillDays;
+  $('#hu').onchange = () => { localStorage.chartU = $('#hu').value; $('#hd').innerHTML = ''; fillDays(); loadHistory(); };
   $('#hd').onchange = $('#htf').onchange = $('#hrow').onchange = $('#hgo').onclick = loadHistory;
   $('#hc').onclick = $('#hc').onmousemove = e => {
     if (!hist.bars.length) return;
     const i = Math.min(hist.bars.length - 1, Math.floor(e.offsetX / ($('#hc').clientWidth - 110) * hist.bars.length)), b = hist.bars[i];
     $('#hinfo').textContent = `${istTime(b.t)}  O ${fmt(b.o)}  H ${fmt(b.h)}  L ${fmt(b.l)}  C ${fmt(b.c)}  Vol ${fmt(b.volume, 0)}  Delta ${fmt(b.delta, 0)}`;
-    if (e.type === 'click') { hist.end = i + 1; drawHistory(); }
+    if (e.type === 'click') { fpOff = hist.bars.length - (i + 1); drawHistory(); }
   };
   try {
     const r = await api('/recorder/status');
@@ -426,32 +350,46 @@ async function historyView() {
   } catch (e) { $('#herr').textContent = e.message; }
 }
 
-async function loadHistory() {
+async function loadHistory(quiet) {  // quiet = live refresh: keep what is on screen and the scroll position
   const sel = hist.days.find(d => d.underlying === $('#hu').value && d.day === $('#hd').value);
-  hist.bars = []; hist.signals = []; $('#herr').textContent = ''; $('#hsum').textContent = ''; $('#hinfo').textContent = ''; $('#hsig').textContent = '';
+  if (!quiet) { fpOff = 0; hist.bars = []; hist.signals = []; $('#herr').textContent = ''; $('#hsum').textContent = ''; $('#hinfo').textContent = ''; $('#hsig').textContent = ''; }
   if (!sel) { $('#hsum').textContent = 'Nothing recorded yet for this underlying.'; return drawHistory(); }
   try {
     hist.row = +$('#hrow').value;
     const r = await api(`/history/bars?security_id=${sel.security_id}&day=${sel.day}&tf=${$('#htf').value}&row=${hist.row}`);
-    hist.bars = r.bars; hist.end = r.bars.length; hist.signals = r.signals || [];
+    hist.bars = r.bars; hist.signals = r.signals || [];
     const total = hist.signals.reduce((a, x) => a + x.r, 0);
     $('#hsig').innerHTML = hist.signals.length ? `${hist.signals.length} signals · total ${fmt(total)}R before costs` + signalRows(hist.signals) : 'No signal on this day.';
     const s = r.summary;
-    if (s) $('#hsum').textContent = `${istTime(s.first)}–${istTime(s.last)} · ${fmt(s.ticks, 0)} trades · volume ${fmt(s.volume, 0)} · ${s.empty_minutes} minutes with no trade in between`;
+    const live = sel.day === istDay();
+    if (s) $('#hsum').textContent = `${live ? '● LIVE · refreshes every 5 s · ' : ''}${istTime(s.first)}–${istTime(s.last)} · ${fmt(s.ticks, 0)} trades · volume ${fmt(s.volume, 0)} · ${s.empty_minutes} minutes with no trade in between`;
     drawHistory();
-  } catch (e) { $('#herr').textContent = e.message; }
+  } catch (e) { if (!quiet) $('#herr').textContent = e.message; }
 }
+const istDay = () => new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+let liveN = 0;
+setInterval(async () => {  // live: re-read today's recorded bars, the all-market alerts and (every minute) the list of days
+  if (!$('#hc') || document.hidden) return;
+  try {
+    if (++liveN % 12 === 0) { hist.days = await api('/history/days'); hist.fillDays(); }
+    if ($('#hd').value === istDay()) await loadHistory(true);
+    const sigs = await api('/signals');
+    const all = Object.entries(sigs).flatMap(([u, v]) => v.signals.map(x => ({ ...x, u }))).sort((a, b) => a.t - b.t).slice(-15);
+    if ($('#sig') && all.length) $('#sig').innerHTML = signalRows(all);
+  } catch { /* try again in 5 s */ }
+}, 5000);
 
 function drawHistory() {
   const cv = $('#hc'); if (!cv) return;
   const dpr = devicePixelRatio || 1, W = cv.clientWidth, H = 300, ph = 220;
   cv.width = W * dpr; cv.height = H * dpr;
   const g = cv.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
-  const fw = $('#hfp'), prof = volumeProfile(hist.bars.slice(0, hist.end), hist.row);
+  const n0 = hist.bars.length, off = fpOff = Math.max(0, Math.min(fpOff, n0 - 3)), end = hist.end = n0 - off;
+  const fw = $('#hfp'), prof = volumeProfile(hist.bars.slice(0, end), hist.row);
   const shown = fpCount(fw.clientWidth - (prof ? 90 : 0));
-  renderFootprint(fw, hist.bars.slice(0, hist.end).slice(-shown), hist.row, null, prof, 'No data');
+  renderFootprint(fw, hist.bars.slice(0, end).slice(-shown), hist.row, null, prof, 'No data');
   const n = hist.bars.length;
-  $('#hvp').textContent = prof ? `Up to ${istTime(hist.bars[hist.end - 1].t)} candle: ${profileText(prof)}` : '';
+  $('#hvp').textContent = prof ? `Up to ${istTime(hist.bars[end - 1].t)} candle: ${profileText(prof)}${off ? ` · ${off} candles back, press Latest to follow live` : ''}` : '';
   if (!n) return;
   const hi = Math.max(...hist.bars.map(b => b.h)), lo = Math.min(...hist.bars.map(b => b.l)), maxV = Math.max(...hist.bars.map(b => b.volume));
   const pw = 110, cw = (W - pw) / n, Y = p => 8 + (hi - p) / ((hi - lo) || 1) * (ph - 16);
