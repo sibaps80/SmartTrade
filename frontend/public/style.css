@@ -15,7 +15,7 @@ nav{display:flex;gap:6px;align-items:center;padding:10px 20px;background:#fff;bo
 nav b{margin-right:18px}nav a{padding:8px 14px;border-radius:999px;color:var(--mut);cursor:pointer;font-weight:600}nav a.on{background:#e8ecf7;color:var(--pri)}
 nav .sp{flex:1}
 .pill{padding:4px 12px;border-radius:999px;font-size:12px;font-weight:700}.pill.paper{background:#e6f4ea;color:var(--buy)}.pill.live{background:#fde7e6;color:var(--sell)}
-main{padding:20px;max-width:1400px;margin:auto}
+main{padding:20px;max-width:2000px;margin:auto}
 .grid{display:grid;gap:16px}.g2{grid-template-columns:2fr 1fr}.g4{grid-template-columns:repeat(4,1fr)}.g3{grid-template-columns:repeat(3,1fr)}
 @media(max-width:900px){.g2,.g3,.g4{grid-template-columns:1fr}}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
