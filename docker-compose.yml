@@ -1,0 +1,39 @@
+services:
+  db:
+    image: mariadb:11
+    environment:
+      MARIADB_DATABASE: smarttrader
+      MARIADB_USER: trader
+      MARIADB_PASSWORD: ${DB_PASSWORD:-trader_pw}
+      MARIADB_ROOT_PASSWORD: ${DB_ROOT_PASSWORD:-root_pw}
+    volumes:
+      - dbdata:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 5s
+      retries: 20
+    restart: unless-stopped
+  backend:
+    build: ./backend
+    environment:
+      PAPER_TRADE: ${PAPER_TRADE:-true}   # safe default; live also needs UI confirmation
+      DB_HOST: db
+      DHAN_APP_ID: ${DHAN_APP_ID:-}
+      DHAN_APP_SECRET: ${DHAN_APP_SECRET:-}
+      DB_PASSWORD: ${DB_PASSWORD:-trader_pw}
+    volumes:
+      - ./data:/data
+    depends_on:
+      db: {condition: service_healthy}
+    expose: ["8000"]
+    restart: unless-stopped
+  frontend:
+    build: ./frontend
+    environment:
+      BACKEND_URL: http://backend:8000
+    ports:
+      - "3000:3000"
+    depends_on: [backend]
+    restart: unless-stopped
+volumes:
+  dbdata:

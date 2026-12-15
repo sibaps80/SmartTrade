@@ -1,0 +1,485 @@
+const $ = (s, r = document) => r.querySelector(s);
+const app = $('#app');
+const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const fmt = (n, d = 2) => (n == null || isNaN(n)) ? '–' : Number(n).toLocaleString('en-IN', { maximumFractionDigits: d });
+async function api(path, method = 'GET', body) {
+  const r = await fetch('/api' + path, { method, headers: body ? { 'Content-Type': 'application/json' } : {}, body: body ? JSON.stringify(body) : undefined });
+  if (r.status === 401 && !path.startsWith('/auth/')) { location.hash = '#/login'; throw new Error('Session expired'); }
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.detail || r.statusText);
+  return d;
+}
+let ws, state = { settings: null, me: null, status: null, bars: [], tick: null, log: [], ctx: {}, profileBars: [] };
+
+/* ---------------- router ---------------- */
+async function route() {
+  const h = location.hash || '#/dashboard';
+  if (ws && h.startsWith('#/login')) { ws.close(); ws = null; }
+  if (h.startsWith('#/login')) return loginView();
+  try { state.me = await api('/auth/me'); } catch { return (location.hash = '#/login'); }
+  state.settings = await api('/settings');
+  shell(h);
+}
+window.addEventListener('hashchange', route);
+route();
+
+/* ---------------- login ---------------- */
+function loginView() {
+  const qerr = decodeURIComponent((location.hash.split('error=')[1] || ''));
+  app.innerHTML = `<div class="login">
+    <a class="link" href="#/" style="margin:0 0 10px;text-align:left">← Back to home</a>
+    <h1>Welcome back</h1><div class="sub">Log in with Dhan</div>
+    <div id="oauth">
+      <label>Email address</label><input id="email" type="email" placeholder="trader@company.com" autocomplete="email">
+      <label>Dhan client ID</label><input id="cid" placeholder="e.g., 1000665876" autocomplete="off">
+      <div class="hint">Enter your email and Client ID, then press Login with Dhan. You sign in on Dhan's own page.</div>
+      <div class="hint">Dhan powers your login and live market data. Want to place orders through Zerodha instead? Connect it after logging in, from the Settings panel.</div>
+      <button class="btn full" id="go">Login with Dhan</button>
+      <button class="link" id="tokmode">Use a Dhan access token instead</button>
+    </div>
+    <div id="tokbox" style="display:none">
+      <label>Dhan client ID</label><input id="cid2" autocomplete="off">
+      <label>Dhan access token</label><input id="tok" type="password" placeholder="access token from web.dhan.co" autocomplete="off">
+      <button class="btn full" id="go2">Login with token</button>
+      <button class="link" id="back">Use Dhan login instead</button>
+    </div>
+    <div class="err" id="err">${esc(qerr)}</div>
+    <button class="link" id="demo">Try demo mode (simulated feed, paper only)</button>
+  </div>`;
+  const fail = e => $('#err').textContent = e.message;
+  $('#go').onclick = async () => {
+    try { $('#err').textContent = ''; const r = await api('/auth/dhan/start', 'POST', { email: $('#email').value.trim(), client_id: $('#cid').value.trim() }); location.href = r.url; } catch (e) { fail(e); }
+  };
+  $('#go2').onclick = async () => { try { await api('/auth/dhan', 'POST', { client_id: $('#cid2').value.trim(), access_token: $('#tok').value.trim() }); location.hash = '#/dashboard'; } catch (e) { fail(e); } };
+  $('#demo').onclick = async () => { try { await api('/auth/demo', 'POST'); location.hash = '#/dashboard'; } catch (e) { fail(e); } };
+  $('#tokmode').onclick = () => { $('#oauth').style.display = 'none'; $('#tokbox').style.display = ''; };
+  $('#back').onclick = () => { $('#oauth').style.display = ''; $('#tokbox').style.display = 'none'; };
+}
+
+/* ---------------- shell ---------------- */
+function shell(h) {
+  const tab = h.startsWith('#/backtest') ? 'backtest' : h.startsWith('#/history') ? 'history' : 'dashboard';
+  const paper = state.settings.paper;
+  app.innerHTML = `<nav><b>Smart Trader</b>
+    <a href="#/dashboard" class="${tab === 'dashboard' ? 'on' : ''}">Orderflow</a>
+    <a href="#/history" class="${tab === 'history' ? 'on' : ''}">History</a>
+    <a href="#/backtest" class="${tab === 'backtest' ? 'on' : ''}">Backtest</a><span class="sp"></span>
+    <span class="pill ${paper ? 'paper' : 'live'}">${paper ? 'PAPER' : 'LIVE'}</span>
+    <a id="out">Log out</a></nav><main id="main"></main>`;
+  $('#out').onclick = async () => { await api('/auth/logout', 'POST'); location.hash = '#/login'; };
+  ({ dashboard, history: historyView, backtest })[tab]();
+}
+
+/* ---------------- dashboard ---------------- */
+async function dashboard() {
+  const s = state.settings, m = $('#main');
+  const of = s.of;
+  m.innerHTML = `
+  ${state.me.demo ? '<div class="warn">Demo mode: simulated ticks at accelerated clock. Paper trading only.</div>' : ''}
+  <div class="grid g4" style="margin-bottom:16px">
+    <div class="card"><h3>Last price</h3><div class="kpi mono" id="k-px">–</div></div>
+    <div class="card"><h3>P&L (realized / open)</h3><div class="kpi mono" id="k-pnl">–</div></div>
+    <div class="card"><h3>Position</h3><div class="kpi mono" id="k-pos">Flat</div></div>
+    <div class="card"><h3>Depth ratio (bid/ask)</h3><div class="kpi mono" id="k-dr">–</div></div>
+  </div>
+  <div class="grid g2">
+    <div class="card"><h3>Footprint · bid × ask (aggressor volume) · day volume profile</h3><canvas id="fp" height="520"></canvas>
+      <div class="hint mono" id="vp"></div>
+      <h3 style="margin-top:16px">Auction strategy alerts (no orders placed)</h3><div id="sig" class="hint" style="overflow:auto;max-height:240px">No signal yet today.</div>
+      <div class="hint" id="halt"></div></div>
+    <div class="grid" style="align-content:start">
+      <div class="card"><h3>Engine</h3>
+        <div class="row"><button class="btn sm" id="start">Start</button><button class="btn sm sec" id="stop">Stop</button><button class="btn sm red" id="flat">Flatten</button><button class="btn sm sec" id="verify">Verify data</button></div>
+        <div class="hint" id="eng"></div><div id="ver" style="overflow:auto;max-height:260px"></div></div>
+      <div class="card"><h3>Settings</h3>
+        <div class="row"><div><label>Underlying</label><select id="u"><option>NIFTY</option><option>BANKNIFTY</option><option>CRUDEOIL</option></select></div>
+        <div><label>Contract</label><select id="inst"><option value="">load…</option></select></div></div>
+        <div class="row"><div><label>Timeframe</label><select id="tf">${[60, 180, 300, 900].map(v => `<option value="${v}" ${s.timeframe_sec == v ? 'selected' : ''}>${v / 60}m</option>`)}</select></div>
+        <div><label>Lots</label><input id="lots" type="number" min="1" value="${s.lots}"></div>
+        <div><label>Max daily loss ₹</label><input id="mdl" type="number" value="${s.max_daily_loss}"></div></div>
+        <div class="row"><div><label>Stack n</label><input id="stack" type="number" value="${of.stack}"></div>
+        <div><label>Imb ratio</label><input id="ratio" type="number" step="0.5" value="${of.imb_ratio}"></div>
+        <div><label>Row size (pts)</label><input id="row" type="number" min="0.05" step="1" value="${s.row_size}"></div>
+        <div><label>ADX min</label><input id="adxm" type="number" value="${of.adx_min}"></div></div>
+        <div class="row"><div><label>Mode</label><select id="paper"><option value="1" ${s.paper ? 'selected' : ''}>Paper (default)</option><option value="0" ${!s.paper ? 'selected' : ''}>LIVE orders</option></select></div>
+        <div><label>Order broker</label><select id="brk"><option value="dhan" ${s.broker == 'dhan' ? 'selected' : ''}>Dhan</option><option value="zerodha" ${s.broker == 'zerodha' ? 'selected' : ''}>Zerodha Kite</option></select></div></div>
+        <div class="row" style="margin-top:12px"><button class="btn sm" id="save">Save</button><button class="btn sm sec" id="kite">Connect Kite</button></div>
+        <div id="kitebox"></div><div class="err" id="serr"></div></div>
+      <div class="card"><h3>Signals &amp; orders</h3><div class="log mono" id="log"></div></div>
+    </div></div>`;
+  $('#u').value = s.underlying;
+  loadInstruments();
+  $('#u').onchange = () => { s.underlying = $('#u').value; $('#row').value = { NIFTY: 10, BANKNIFTY: 10, CRUDEOIL: 2 }[s.underlying]; loadInstruments(); };
+  $('#save').onclick = saveSettings;
+  $('#start').onclick = () => act('/engine/start');
+  $('#stop').onclick = () => act('/engine/stop');
+  $('#flat').onclick = () => act('/engine/flatten');
+  $('#kite').onclick = kiteBox;
+  $('#verify').onclick = verifyData;
+  const st = await api('/engine/status');
+  if (st.bars) { state.bars = st.bars; state.log = st.log || []; }
+  renderStatus({ ticks: 0, ...st });
+  connectWs();
+  state.profileBars = []; state.signals = [];
+  renderLog(); drawFootprint(); loadProfile();
+}
+
+async function loadProfile() {
+  if ($('#eng') && !state.status?.running) { try { const st = await api('/engine/status'); if (st.running) renderStatus({ ticks: 0, ...st }); } catch { /* try again later */ } }
+  const s = state.settings, sec = s?.inst?.dhan_security_id;
+  if (!$('#fp') || !sec || state.me.demo) return;
+  const day = new Date(Date.now() + 19800000).toISOString().slice(0, 10);  // IST date
+  try { const r = await api(`/history/bars?security_id=${sec}&day=${day}&tf=${s.timeframe_sec}&row=${s.row_size}`); state.profileBars = r.bars; state.signals = r.signals || []; drawFootprint();
+    if ($('#sig') && state.signals.length) $('#sig').innerHTML = signalRows(state.signals);
+  } catch { /* keep the last profile */ }
+}
+setInterval(loadProfile, 30000);
+
+async function verifyData() {
+  const el = $('#ver'); el.textContent = 'Comparing with Dhan candles…';
+  try {
+    const r = await api('/engine/verify'), s = r.summary;
+    const head = s.bars ? `<div class="hint"><b>${s.bars} full bars</b> · median volume captured ${s.median_vol_pct}% · within 5 ticks: high ${s.high_within_5_ticks_pct}%, low ${s.low_within_5_ticks_pct}%, close ${s.close_within_5_ticks_pct}%</div>` : '<div class="hint">No complete bars to compare yet.</div>';
+    el.innerHTML = head + `<table><tr><th>Bar</th><th>Ours</th><th>Dhan</th><th>Vol %</th><th>ΔH</th><th>ΔL</th><th>ΔC</th></tr>${r.rows.map(x => `<tr><td>${new Date(x.t * 1000).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Kolkata' })}${x.partial ? ' *' : ''}</td><td>${fmt(x.vol, 0)}</td><td>${fmt(x.official_vol, 0)}</td><td>${x.vol_pct ?? '–'}</td><td>${x.d_high}</td><td>${x.d_low}</td><td>${x.d_close}</td></tr>`).join('')}</table>`;
+  } catch (e) { el.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+}
+
+async function act(p) { try { $('#serr').textContent = ''; renderStatus({ ticks: 0, ...await api(p, 'POST') }); drawFootprint(); } catch (e) { $('#serr').textContent = e.message; } }
+function renderStatus(st) {
+  state.status = st;
+  const e = $('#eng'); if (!e) return;
+  $('#start').disabled = !!st.running;
+  if (!st.running) { e.textContent = state.settings.paper ? 'Stopped · starts by itself at 09:00 IST after a Dhan login, unless you pressed Stop today (then use Start)' : 'Stopped · LIVE mode never starts by itself: press Start'; return; }
+  const feed = Object.entries(st.feed || {}).map(([n, f]) => `<div class="${f.state === 'error' ? 'sell' : ''}">${n} feed: ${esc(f.state)}${f.detail ? ' · ' + esc(f.detail) : ''}</div>`).join('');
+  e.innerHTML = `Running · ${st.simulated ? 'simulated feed' : 'Dhan live feed'} · orders → ${st.paper ? 'paper' : esc(st.broker)}<div>ticks received: <b id="ticks">${st.ticks || 0}</b></div>${feed}`;
+}
+
+async function loadInstruments() {
+  const sel = $('#inst'); if (!sel) return;
+  if (state.me.demo) { sel.innerHTML = '<option>Simulated</option>'; return; }
+  try {
+    const list = await api('/instruments/' + $('#u').value);
+    state.insts = list;
+    sel.innerHTML = list.map(i => `<option value="${i.dhan_security_id}">${esc(i.symbol)} (${i.expiry})</option>`).join('');
+    const cur = list.find(i => i.dhan_security_id == state.settings.inst.dhan_security_id) || list[0];
+    if (cur) sel.value = cur.dhan_security_id;
+  } catch (e) { sel.innerHTML = '<option value="">unavailable</option>'; $('#serr').textContent = e.message; }
+}
+
+async function saveSettings() {
+  const body = {
+    underlying: $('#u').value, timeframe_sec: +$('#tf').value, lots: +$('#lots').value, max_daily_loss: +$('#mdl').value,
+    row_size: +$('#row').value, broker: $('#brk').value, paper: $('#paper').value === '1',
+    of: { ...state.settings.of, stack: +$('#stack').value, imb_ratio: +$('#ratio').value, adx_min: +$('#adxm').value },
+  };
+  const i = (state.insts || []).find(x => x.dhan_security_id == $('#inst').value);
+  if (i) Object.assign(body, { lot_size: i.lot_size, multiplier: i.multiplier, tick: i.tick, inst: { instrument: i.instrument_name, dhan_security_id: i.dhan_security_id, dhan_segment: i.dhan_segment, kite_symbol: i.kite_symbol, kite_exchange: i.kite_exchange } });
+  if (!body.paper) {
+    if (prompt('This enables REAL orders with real money. Type LIVE to confirm.') !== 'LIVE') return;
+    body.confirm_live = 'LIVE';
+  }
+  try { state.settings = await api('/settings', 'PUT', body); $('#serr').textContent = ''; shell(location.hash); } catch (e) { $('#serr').textContent = e.message; }
+}
+
+function kiteBox() {
+  $('#kitebox').innerHTML = `<label>Kite API key</label><input id="kk"><label>API secret</label><input id="ks" type="password">
+    <div class="row" style="margin-top:10px"><button class="btn sm sec" id="kopen">1. Open Kite login</button></div>
+    <label>request_token (from redirect URL)</label><input id="krt"><div class="row" style="margin-top:10px"><button class="btn sm" id="kgo">2. Connect</button></div>`;
+  $('#kopen').onclick = async () => { try { const r = await api('/auth/kite/login-url', 'POST', { api_key: $('#kk').value.trim(), api_secret: $('#ks').value.trim() }); window.open(r.url, '_blank'); } catch (e) { $('#serr').textContent = e.message; } };
+  $('#kgo').onclick = async () => { try { await api('/auth/kite/session', 'POST', { api_key: $('#kk').value.trim(), api_secret: $('#ks').value.trim(), request_token: $('#krt').value.trim() }); $('#kitebox').innerHTML = '<div class="hint buy">Kite connected for this session.</div>'; } catch (e) { $('#serr').textContent = e.message; } };
+}
+
+function connectWs() {
+  if (ws && ws.readyState <= 1) return;
+  ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/live');
+  ws.onmessage = e => {
+    const m = JSON.parse(e.data);
+    if (m.type === 'tick') { state.tick = m; paintKpis(); if ($('#ticks')) $('#ticks').textContent = ++state.status.ticks; if (!raf) raf = requestAnimationFrame(() => { raf = 0; drawFootprint(); }); }
+    else if (m.type === 'feed') renderStatus({ ...state.status, feed: m.feed, ticks: m.ticks });
+    else if (m.type === 'bar') { state.bars.push(m.bar); state.bars = state.bars.slice(-30); state.ctx = m.ctx; }
+    else if (m.type === 'event') { state.log.push(m); state.log = state.log.slice(-60); renderLog(); }
+  };
+  ws.onclose = () => { ws = null; if (location.hash.startsWith('#/dash') || location.hash === '') setTimeout(connectWs, 2000); };
+}
+let raf = 0;
+
+function paintKpis() {
+  const t = state.tick; if (!t || !$('#k-px')) return;
+  $('#k-px').textContent = fmt(t.price);
+  const p = t.pnl; $('#k-pnl').innerHTML = `<span class="${p.realized >= 0 ? 'buy' : 'sell'}">${fmt(p.realized, 0)}</span> / <span class="${p.unrealized >= 0 ? 'buy' : 'sell'}">${fmt(p.unrealized, 0)}</span>`;
+  $('#k-pos').textContent = t.pos ? `${t.pos.side > 0 ? 'LONG' : 'SHORT'} ${t.pos.qty} @ ${fmt(t.pos.entry)}` : 'Flat';
+  $('#k-dr').textContent = fmt(t.depth_ratio, 2);
+  $('#halt').innerHTML = t.halted ? `<span class="sell">HALTED: ${esc(t.halted)}</span>` : '';
+}
+
+function renderLog() {
+  const l = $('#log'); if (!l) return;
+  l.innerHTML = state.log.slice().reverse().map(e => {
+    const time = new Date(e.ts * 1000).toLocaleTimeString();
+    const side = e.side != null ? (e.side > 0 ? 'buy' : 'sell') : (e.pnl != null ? (e.pnl >= 0 ? 'buy' : 'sell') : '');
+    return `<div><span class="${side}"><b>${esc(e.kind)}</b></span> ${esc(e.reason || e.error || '')} ${e.price ? '@ ' + fmt(e.price) : ''} ${e.pnl != null ? '· pnl ' + fmt(e.pnl, 0) : ''} <span style="color:#99a">${state.me.demo ? '' : time}</span></div>`;
+  }).join('');
+}
+
+/* Volume profile of the given bars. POC = busiest row; value area = 70% of volume grown outward from the POC.
+   VAL / VAH are the bottom / top edges of that area; POC is the lower edge of its row, like the footprint. */
+function volumeProfile(bars, step) {
+  const rows = new Map();
+  for (const b of bars) for (const [p, [sv, bv]] of Object.entries(b.levels)) {
+    const k = Math.floor(+p / step + 1e-6);
+    rows.set(k, (rows.get(k) || 0) + sv + bv);
+  }
+  if (!rows.size) return null;
+  let poc, max = 0, total = 0;
+  for (const [k, v] of rows) { total += v; if (v > max) { max = v; poc = k; } }
+  const first = Math.min(...rows.keys()), last = Math.max(...rows.keys());
+  let lo = poc, hi = poc, inside = max;
+  while (inside < total * 0.7 && (lo > first || hi < last)) {
+    const up = hi < last ? rows.get(hi + 1) || 0 : -1, down = lo > first ? rows.get(lo - 1) || 0 : -1;
+    if (up >= down) { hi++; inside += up; } else { lo--; inside += down; }
+  }
+  return { rows, max, lo, hi, pocK: poc, poc: poc * step, val: lo * step, vah: (hi + 1) * step };
+}
+const signalRows = list => `<table><tr><th>Time</th><th>Signal</th><th>Setup</th><th>Entry</th><th>Stop</th><th>Target</th><th>Result</th></tr>${list.slice().reverse().map(x =>
+  `<tr><td>${new Date(x.t * 1000).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' })}</td><td class="${x.side > 0 ? 'buy' : 'sell'}"><b>${x.side > 0 ? 'BUY' : 'SELL'}</b></td><td>${x.setup}</td><td>${fmt(x.entry)}</td><td>${fmt(x.stop)}</td><td>${fmt(x.target)}</td><td class="${x.r >= 0 ? 'buy' : 'sell'}">${x.result} ${x.r > 0 ? '+' : ''}${x.r}R</td></tr>`).join('')}</table>`;
+const profileText = p => `POC ${fmt(p.poc)} · VAH ${fmt(p.vah)} · VAL ${fmt(p.val)}`;
+/* histogram against the right edge (rows inside the value area darker) + POC / VAH / VAL lines */
+function drawProfile(g, p, step, yOf, right, width, lineFrom, maxY) {
+  for (const [k, v] of p.rows) {
+    const y = yOf((k + 1) * step), h = yOf(k * step) - y;
+    if (y < -0.5 || y + h > maxY + 0.5) continue;
+    g.fillStyle = k === p.pocK ? 'rgba(245,158,11,.75)' : `rgba(42,91,215,${k >= p.lo && k <= p.hi ? 0.4 : 0.15})`;
+    g.fillRect(right - v / p.max * width, y + 0.5, v / p.max * width, Math.max(1, h - 1));
+  }
+  g.font = '10px sans-serif'; g.textAlign = 'left'; g.textBaseline = 'bottom';
+  for (const [label, price, col] of [['VAH', p.vah, '#7c3aed'], ['POC', p.poc + step / 2, '#d97706'], ['VAL', p.val, '#7c3aed']]) {
+    const y = yOf(price); if (y < 0 || y > maxY) continue;
+    g.strokeStyle = g.fillStyle = col; g.setLineDash([6, 4]); g.beginPath(); g.moveTo(lineFrom, y); g.lineTo(right, y); g.stroke(); g.setLineDash([]);
+    g.fillText(label, right - width, y - 1);
+  }
+}
+
+/* Footprint renderer: last N bars (+ forming bar), price rows, "sell x buy" cells */
+function drawFootprint() {
+  const cv = $('#fp'); if (!cv) return;
+  const bars = [...state.bars]; if (state.tick?.bar) bars.push(state.tick.bar);
+  const prof = volumeProfile(state.profileBars, state.settings.row_size);
+  if ($('#vp')) $('#vp').textContent = prof ? 'Recorded today: ' + profileText(prof) : 'Volume profile appears once today\'s trades for this contract are recorded.';
+  renderFootprint(cv, bars, state.settings.row_size, state.tick?.pos, prof,  // same rows the backend uses for imbalances
+    state.status?.running ? 'Waiting for the first tick (market hours 09:15–15:30 IST). See Engine panel for feed status.' : 'Start the engine to see live footprint bars');
+}
+function renderFootprint(cv, bars, step, pos, prof, emptyText) {
+  const dpr = devicePixelRatio || 1, W = cv.clientWidth, H = 520;
+  cv.width = W * dpr; cv.height = H * dpr;
+  const g = cv.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
+  const pw = prof ? 90 : 0, bw = W - pw;  // right strip for the volume profile
+  const n = Math.min(bars.length, Math.max(3, Math.floor(bw / 110))); const vis = bars.slice(-n);
+  if (!vis.length) { g.fillStyle = '#667085'; g.font = '14px sans-serif'; g.fillText(emptyText, 20, 40); return; }
+  const rowKey = p => Math.floor(p / step + 1e-6);
+  const top = Math.max(...vis.map(b => rowKey(b.h))), bot = Math.min(...vis.map(b => rowKey(b.l)));
+  const rows = top - bot + 1, rh = Math.min(44, (H - 60) / rows), cw = bw / n;
+  const rowOf = p => top - rowKey(p);
+  const yOf = p => ((top + 1) * step - p) / step * rh;  // exact price position
+  g.font = '11px ui-monospace,Menlo,monospace'; g.textBaseline = 'middle';
+  vis.forEach((b, i) => {
+    const x = i * cw, agg = {};
+    for (const [p, [sv, bv]] of Object.entries(b.levels)) { const r = rowOf(+p); (agg[r] ||= [0, 0]); agg[r][0] += sv; agg[r][1] += bv; }
+    const maxv = Math.max(1, ...Object.values(agg).map(v => v[0] + v[1]));
+    const buyI = new Set(b.buy_imb.map(p => rowOf(p))), sellI = new Set(b.sell_imb.map(p => rowOf(p)));
+    const pocR = b.poc != null ? rowOf(b.poc) : -1;
+    for (const [r, [sv, bv]] of Object.entries(agg)) {
+      const y = r * rh, a = (sv + bv) / maxv;
+      g.fillStyle = `rgba(42,91,215,${0.08 + a * 0.3})`; g.fillRect(x + 4, y + 1, cw - 8, rh - 2);
+      if (+r === pocR) { g.strokeStyle = '#f59e0b'; g.lineWidth = 1.5; g.strokeRect(x + 4, y + 1, cw - 8, rh - 2); }
+      g.fillStyle = sellI.has(+r) ? '#d93025' : '#344054'; g.textAlign = 'right'; g.fillText(fmt(sv, 0), x + cw / 2 - 4, y + rh / 2);
+      g.fillStyle = buyI.has(+r) ? '#0f9d58' : '#344054'; g.textAlign = 'left'; g.fillText(fmt(bv, 0), x + cw / 2 + 4, y + rh / 2);
+    }
+    g.fillStyle = b.c >= b.o ? '#0f9d58' : '#d93025'; g.fillRect(x + 1, Math.min(yOf(b.o), yOf(b.c)), 3, Math.max(2, Math.abs(yOf(b.c) - yOf(b.o))));
+    g.textAlign = 'center'; g.fillStyle = b.delta >= 0 ? '#0f9d58' : '#d93025'; g.fillText('Δ ' + fmt(b.delta, 0), x + cw / 2, H - 38);
+    g.fillStyle = '#667085'; g.fillText('CVD ' + fmt(b.cvd, 0), x + cw / 2, H - 20); g.fillText('V ' + fmt(b.volume, 0), x + cw / 2, H - 4);
+  });
+  if (prof) drawProfile(g, prof, step, yOf, W - 2, pw - 6, 0, rows * rh);
+  g.fillStyle = '#667085'; g.textAlign = 'right'; g.textBaseline = 'middle'; g.font = '11px ui-monospace,Menlo,monospace';
+  if (pos) for (const [lbl, px, col] of [['SL', pos.sl, '#d93025'], ['TP', pos.tp, '#0f9d58'], ['ENTRY', pos.entry, '#2a5bd7']]) {
+    const y = yOf(px); if (y < 0 || y > H - 60) continue;
+    g.strokeStyle = col; g.setLineDash([5, 4]); g.beginPath(); g.moveTo(0, y); g.lineTo(W, y); g.stroke(); g.setLineDash([]); g.fillStyle = col; g.fillText(lbl, W - 4, y - 6);
+  }
+}
+window.addEventListener('resize', () => { $('#fp') && drawFootprint(); $('#hc') && drawHistory(); });
+
+/* ---------------- recorded history ---------------- */
+let hist = { days: [], bars: [], end: 0, row: 10 };
+const istTime = t => new Date(t * 1000).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' });
+const defaultRow = u => ({ NIFTY: 10, BANKNIFTY: 10, SENSEX: 20, CRUDEOIL: 2 })[u];
+
+async function historyView() {
+  $('#main').innerHTML = `
+  <div class="card" style="margin-bottom:16px"><h3>Recorder</h3><div id="rec" class="hint">…</div></div>
+  <div class="card" style="margin-bottom:16px">
+    <div class="row"><div><label>Underlying</label><select id="hu">${['NIFTY', 'BANKNIFTY', 'SENSEX', 'CRUDEOIL'].map(u => `<option>${u}</option>`).join('')}</select></div>
+    <div><label>Day</label><select id="hd"></select></div>
+    <div><label>Timeframe</label><select id="htf">${[60, 180, 300, 900].map(v => `<option value="${v}" ${v === 300 ? 'selected' : ''}>${v / 60}m</option>`).join('')}</select></div>
+    <div><label>Row size (pts)</label><input id="hrow" type="number" min="0.05" step="1" value="10"></div>
+    <div><button class="btn sm" id="hgo">Reload</button></div></div>
+    <div class="hint" id="hsum"></div><div class="err" id="herr"></div></div>
+  <div class="card" style="margin-bottom:16px"><h3>Price (OHLC), volume and volume profile · click a candle to see the day up to that point</h3><canvas id="hc" height="300"></canvas><div class="hint mono" id="hvp"></div><div class="hint mono" id="hinfo"></div></div>
+  <div class="card" style="margin-bottom:16px"><h3>Auction strategy signals for this day</h3><div class="hint" id="hsig"></div></div>
+  <div class="card"><h3>Footprint · bid × ask</h3><canvas id="hfp" height="520"></canvas></div>`;
+  const fillDays = () => {
+    const rows = hist.days.filter(d => d.underlying === $('#hu').value);
+    $('#hd').innerHTML = rows.map(d => `<option value="${d.day}">${d.day} · ${esc(d.symbol)}</option>`).join('');
+    $('#hrow').value = defaultRow($('#hu').value);
+  };
+  $('#hu').onchange = () => { fillDays(); loadHistory(); };
+  $('#hd').onchange = $('#htf').onchange = $('#hrow').onchange = $('#hgo').onclick = loadHistory;
+  $('#hc').onclick = $('#hc').onmousemove = e => {
+    if (!hist.bars.length) return;
+    const i = Math.min(hist.bars.length - 1, Math.floor(e.offsetX / ($('#hc').clientWidth - 110) * hist.bars.length)), b = hist.bars[i];
+    $('#hinfo').textContent = `${istTime(b.t)}  O ${fmt(b.o)}  H ${fmt(b.h)}  L ${fmt(b.l)}  C ${fmt(b.c)}  Vol ${fmt(b.volume, 0)}  Delta ${fmt(b.delta, 0)}`;
+    if (e.type === 'click') { hist.end = i + 1; drawHistory(); }
+  };
+  try {
+    const r = await api('/recorder/status');
+    $('#rec').innerHTML = `<b class="${r.state === 'recording' ? 'buy' : 'sell'}">${esc(r.state)}</b> ${esc(r.detail)}` +
+      r.instruments.map(i => `<div>${esc(i.symbol)}: ${fmt(i.ticks, 0)} trades since restart${i.last ? ' · last ' + istTime(i.last) : ''}</div>`).join('') +
+      r.chain.underlyings.map(i => `<div>${i.underlying} option chain${i.expiry ? ' (' + i.expiry + ')' : ''}: ${i.snapshots} snapshots since restart${i.last ? ' · last ' + istTime(i.last) : ' · records 09:15–15:30'}</div>`).join('') +
+      (r.chain.detail ? `<div class="sell">option chain: ${esc(r.chain.detail)}</div>` : '');
+    hist.days = await api('/history/days'); fillDays(); loadHistory();
+  } catch (e) { $('#herr').textContent = e.message; }
+}
+
+async function loadHistory() {
+  const sel = hist.days.find(d => d.underlying === $('#hu').value && d.day === $('#hd').value);
+  hist.bars = []; hist.signals = []; $('#herr').textContent = ''; $('#hsum').textContent = ''; $('#hinfo').textContent = ''; $('#hsig').textContent = '';
+  if (!sel) { $('#hsum').textContent = 'Nothing recorded yet for this underlying.'; return drawHistory(); }
+  try {
+    hist.row = +$('#hrow').value;
+    const r = await api(`/history/bars?security_id=${sel.security_id}&day=${sel.day}&tf=${$('#htf').value}&row=${hist.row}`);
+    hist.bars = r.bars; hist.end = r.bars.length; hist.signals = r.signals || [];
+    const total = hist.signals.reduce((a, x) => a + x.r, 0);
+    $('#hsig').innerHTML = hist.signals.length ? `${hist.signals.length} signals · total ${fmt(total)}R before costs` + signalRows(hist.signals) : 'No signal on this day.';
+    const s = r.summary;
+    if (s) $('#hsum').textContent = `${istTime(s.first)}–${istTime(s.last)} · ${fmt(s.ticks, 0)} trades · volume ${fmt(s.volume, 0)} · ${s.empty_minutes} minutes with no trade in between`;
+    drawHistory();
+  } catch (e) { $('#herr').textContent = e.message; }
+}
+
+function drawHistory() {
+  const cv = $('#hc'); if (!cv) return;
+  const dpr = devicePixelRatio || 1, W = cv.clientWidth, H = 300, ph = 220;
+  cv.width = W * dpr; cv.height = H * dpr;
+  const g = cv.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
+  const fw = $('#hfp'), shown = Math.max(3, Math.floor(fw.clientWidth / 110));
+  const prof = volumeProfile(hist.bars.slice(0, hist.end), hist.row);
+  renderFootprint(fw, hist.bars.slice(0, hist.end).slice(-shown), hist.row, null, prof, 'No data');
+  const n = hist.bars.length;
+  $('#hvp').textContent = prof ? `Up to ${istTime(hist.bars[hist.end - 1].t)} candle: ${profileText(prof)}` : '';
+  if (!n) return;
+  const hi = Math.max(...hist.bars.map(b => b.h)), lo = Math.min(...hist.bars.map(b => b.l)), maxV = Math.max(...hist.bars.map(b => b.volume));
+  const pw = 110, cw = (W - pw) / n, Y = p => 8 + (hi - p) / ((hi - lo) || 1) * (ph - 16);
+  g.fillStyle = 'rgba(42,91,215,.08)'; g.fillRect(Math.max(0, hist.end - shown) * cw, 0, Math.min(shown, hist.end) * cw, H);
+  hist.bars.forEach((b, i) => {
+    const x = i * cw + cw / 2, col = b.c >= b.o ? '#0f9d58' : '#d93025', w = Math.max(1, cw * 0.7);
+    g.strokeStyle = g.fillStyle = col; g.beginPath(); g.moveTo(x, Y(b.h)); g.lineTo(x, Y(b.l)); g.stroke();
+    g.fillRect(x - w / 2, Math.min(Y(b.o), Y(b.c)), w, Math.max(1, Math.abs(Y(b.c) - Y(b.o))));
+    const vh = b.volume / maxV * (H - ph - 14); g.globalAlpha = 0.5; g.fillRect(x - w / 2, H - 14 - vh, w, vh); g.globalAlpha = 1;
+  });
+  g.font = '14px sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+  for (const x of hist.signals) {  // markers only up to the selected candle
+    const i = hist.bars.findIndex(b => b.t === x.t); if (i < 0 || i >= hist.end) continue;
+    g.fillStyle = x.side > 0 ? '#0f9d58' : '#d93025';
+    g.fillText(x.side > 0 ? '▲' : '▼', i * cw + cw / 2, x.side > 0 ? Y(hist.bars[i].l) + 10 : Y(hist.bars[i].h) - 10);
+  }
+  g.textAlign = 'left'; g.textBaseline = 'alphabetic';
+  g.fillStyle = '#667085'; g.font = '11px sans-serif';
+  g.fillText(fmt(hi), 2, 10); g.fillText(fmt(lo), 2, ph); g.fillText(istTime(hist.bars[0].t), 2, H - 2);
+  g.textAlign = 'right'; g.fillText(istTime(hist.bars[n - 1].t), W - pw, H - 2);
+  if (prof) drawProfile(g, prof, hist.row, Y, W - 2, pw - 8, 0, ph);
+}
+
+/* ---------------- backtest ---------------- */
+async function backtest() {
+  const m = $('#main');
+  const meta = await api('/backtest/strategies');
+  const strat = meta.strategies, common = meta.common;
+  m.innerHTML = `<div class="grid g2" style="grid-template-columns:1fr 2fr">
+    <div class="card"><h3>Configuration</h3>
+      <label>Strategy</label><select id="st">${Object.entries(strat).map(([k, v]) => `<option value="${k}">${esc(v.label)}</option>`)}</select>
+      <label>Data</label><select id="src"><option value="synthetic">Synthetic (demo)</option>${state.me.dhan ? '<option value="dhan">Dhan historical</option>' : ''}</select>
+      <div id="dhanbox" style="display:none">
+        <label>Instrument</label><select id="pick"><option>loading…</option></select>
+        <div class="row"><div><label>Or search</label><select id="skind"><option value="equity">NSE stock</option><option value="stock_future">Stock future</option><option value="index">Index</option></select></div>
+        <div style="flex:2"><label>&nbsp;</label><input id="sq" placeholder="type 2+ letters e.g. RELI" autocomplete="off"></div></div>
+        <div class="hint" id="sel"></div></div>
+      <div class="row"><div><label>Interval (min)</label><select id="iv"><option>1</option><option>5</option><option>15</option></select></div><div><label>Days</label><input id="days" type="number" value="40"></div></div>
+      <div class="row"><div><label>Qty</label><input id="qty" type="number" value="75"></div><div><label>Cost / side (pts)</label><input id="cost" type="number" step="0.1" value="1"></div></div>
+      <h3 style="margin-top:18px">Parameter grid <span style="text-transform:none;letter-spacing:0">(comma-separated values)</span></h3><div id="params"></div>
+      <button class="btn full" id="run">Run backtest</button><div class="hint" id="bmsg"></div><div class="err" id="berr"></div></div>
+    <div class="grid" style="align-content:start">
+      <div class="card"><h3>Results · ranked by net P&L</h3><div style="overflow:auto;max-height:340px"><table id="res"><thead></thead><tbody></tbody></table></div></div>
+      <div class="card"><h3>Equity curve (selected row)</h3><canvas id="eq" height="240"></canvas></div>
+      <div class="card"><h3>Trades (selected row)</h3><div style="overflow:auto;max-height:260px"><table id="tr"></table></div></div>
+    </div></div>`;
+  const renderParams = () => {
+    const sp = { ...strat[$('#st').value].params, ...common };
+    $('#params').innerHTML = `<div class="row">${Object.entries(sp).map(([k, v]) => `<div><label>${k}</label><input data-p="${k}" value="${v}"></div>`).join('')}</div>`;
+  };
+  $('#st').onchange = renderParams; renderParams();
+  let chosen = null;
+  const choose = i => { chosen = i; $('#sel').textContent = i ? `${i.symbol} · id ${i.dhan_security_id} · ${i.dhan_segment}/${i.instrument} · lot ${i.lot_size}` : ''; if (i) $('#qty').value = i.lot_size * (i.multiplier || 1); };
+  const loadCatalog = async () => {
+    try {
+      const cat = await api('/instruments/catalog'); state.cat = cat;
+      $('#pick').innerHTML = cat.map((c, i) => `<option value="${i}">${esc(c.label)}</option>`).join(''); choose(cat[0]);
+    } catch (e) { $('#pick').innerHTML = '<option>unavailable</option>'; $('#berr').textContent = e.message; }
+  };
+  $('#pick').onchange = () => choose(state.cat[+$('#pick').value]);
+  let tmr; $('#sq').oninput = () => { clearTimeout(tmr); tmr = setTimeout(async () => {
+    const q = $('#sq').value.trim(); if (q.length < 2) return;
+    try {
+      const r = await api(`/instruments/search?q=${encodeURIComponent(q)}&kind=${$('#skind').value}`);
+      if (!r.length) return $('#sel').textContent = 'no match';
+      state.cat = r; $('#pick').innerHTML = r.map((c, i) => `<option value="${i}">${esc(c.label)}${c.expiry ? ' · ' + c.expiry : ''}</option>`).join(''); choose(r[0]);
+    } catch (e) { $('#berr').textContent = e.message; } }, 350); };
+  $('#src').onchange = () => { const d = $('#src').value === 'dhan'; $('#dhanbox').style.display = d ? '' : 'none'; if (d && !state.cat) loadCatalog(); };
+  $('#run').onclick = async () => {
+    const grid = {};
+    document.querySelectorAll('[data-p]').forEach(i => grid[i.dataset.p] = i.value.split(',').map(x => +x.trim()).filter(x => !isNaN(x)));
+    const combos = Object.values(grid).reduce((a, v) => a * Math.max(1, v.length), 1);
+    $('#berr').textContent = ''; $('#bmsg').textContent = `Running ${combos} combinations…`; $('#run').disabled = true;
+    try {
+      const r = await api('/backtest/run', 'POST', { strategy: $('#st').value, grid, source: $('#src').value, security_id: chosen?.dhan_security_id || '', segment: chosen?.dhan_segment || 'NSE_FNO', instrument: chosen?.instrument || 'FUTIDX', interval: +$('#iv').value, days: +$('#days').value, qty: +$('#qty').value, cost: +$('#cost').value });
+      $('#bmsg').textContent = `${r.candles} candles · ${r.from.slice(0, 10)} → ${r.to.slice(0, 10)} · ${r.combos} combinations`;
+      showResults(r.results);
+    } catch (e) { $('#berr').textContent = e.message; $('#bmsg').textContent = ''; }
+    $('#run').disabled = false;
+  };
+}
+
+function showResults(results) {
+  const keys = Object.keys(results[0].params).filter(k => new Set(results.map(r => r.params[k])).size > 1);
+  const cols = ['net', 'trades', 'win_rate', 'profit_factor', 'max_dd', 'avg_trade', 'sharpe'];
+  $('#res thead').innerHTML = `<tr><th>#</th>${keys.map(k => `<th>${k}</th>`).join('')}${cols.map(c => `<th>${c.replace('_', ' ')}</th>`).join('')}</tr>`;
+  $('#res tbody').innerHTML = results.slice(0, 200).map((r, i) => `<tr data-i="${i}"><td>${i + 1}</td>${keys.map(k => `<td>${r.params[k]}</td>`).join('')}${cols.map(c => `<td class="${c === 'net' ? (r.net >= 0 ? 'buy' : 'sell') : ''}">${fmt(r[c])}</td>`).join('')}</tr>`).join('');
+  const pick = i => {
+    document.querySelectorAll('#res tbody tr').forEach(t => t.classList.toggle('sel', +t.dataset.i === i));
+    const r = results[i];
+    if (!r.equity) { $('#tr').innerHTML = '<tr><td>Detail kept only for the top 20 results</td></tr>'; drawEquity([]); return; }
+    drawEquity(r.equity);
+    $('#tr').innerHTML = '<tr><th>Entry</th><th>Side</th><th>In</th><th>Out</th><th>P&L</th><th>Exit</th></tr>' + r.trade_list.map(t => `<tr><td>${t.entry_time.replace('T', ' ').slice(0, 16)}</td><td>${t.side}</td><td>${t.entry}</td><td>${t.exit}</td><td class="${t.pnl >= 0 ? 'buy' : 'sell'}">${fmt(t.pnl)}</td><td>${t.reason}</td></tr>`).join('');
+  };
+  document.querySelectorAll('#res tbody tr').forEach(t => t.onclick = () => pick(+t.dataset.i));
+  pick(0);
+}
+
+function drawEquity(eq) {
+  const cv = $('#eq'), dpr = devicePixelRatio || 1, W = cv.clientWidth, H = 240;
+  cv.width = W * dpr; cv.height = H * dpr; const g = cv.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
+  if (eq.length < 2) return;
+  const ys = eq.map(e => e[1]), lo = Math.min(0, ...ys), hi = Math.max(0, ...ys), pad = 24;
+  const X = i => pad + i / (eq.length - 1) * (W - pad * 2), Y = v => H - pad - (v - lo) / ((hi - lo) || 1) * (H - pad * 2);
+  g.strokeStyle = '#e4e7ee'; g.beginPath(); g.moveTo(pad, Y(0)); g.lineTo(W - pad, Y(0)); g.stroke();
+  g.strokeStyle = ys[ys.length - 1] >= 0 ? '#0f9d58' : '#d93025'; g.lineWidth = 2; g.beginPath();
+  ys.forEach((v, i) => i ? g.lineTo(X(i), Y(v)) : g.moveTo(X(i), Y(v))); g.stroke();
+  g.fillStyle = '#667085'; g.font = '11px sans-serif'; g.fillText(fmt(hi, 0), 2, 12); g.fillText(fmt(lo, 0), 2, H - 4);
+}

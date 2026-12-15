@@ -1,0 +1,483 @@
+import asyncio
+import secrets
+from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
+import httpx
+import pandas as pd
+import os
+import time
+from urllib.parse import quote
+from fastapi.responses import RedirectResponse
+from fastapi import Cookie, Depends, FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel
+
+from . import config, db, instruments
+from .backtest import data as btdata
+from .backtest.engine import run_grid
+from .backtest.strategies import STRATEGIES, COMMON
+from .brokers import dhan as dhan_api, zerodha
+from .brokers.dhan import DhanBroker
+from .brokers.paper import PaperBroker
+from .brokers.zerodha import KiteBroker
+from .chain import ChainRecorder, ist
+from .engine import Engine
+from .feed import dhan_feed, simulator
+from .orderflow import auction
+from .orderflow.signals import OFConfig
+from .recorder import Recorder, build_history
+from .verify import compare
+
+app = FastAPI(title="Smart Trader")
+
+
+@app.on_event("startup")
+async def _startup():
+    await db.init()
+    app.state.auto = asyncio.create_task(auto_start_loop())
+
+SESSIONS: dict[str, dict] = {}   # sid -> {dhan:{client_id,token}|None, kite:{...}|None, demo:bool}
+settings = config.load()
+clients: set[WebSocket] = set()
+engine: Engine | None = None
+feed_task: asyncio.Task | None = None
+recorder = Recorder()
+chain = ChainRecorder()
+engine_day: str | None = None    # IST day the engine was started
+stopped_day: str | None = None   # IST day the user pressed Stop: no auto-start again that day
+
+
+async def broadcast(msg: dict):
+    for ws in list(clients):
+        try:
+            await ws.send_json(msg)
+        except Exception:  # noqa: BLE001
+            clients.discard(ws)
+
+
+def session(sid: str | None = Cookie(default=None, alias="sid")) -> dict:
+    if not sid or sid not in SESSIONS:
+        raise HTTPException(401, "not logged in")
+    return SESSIONS[sid]
+
+
+def new_session(resp: Response, data: dict):
+    sid = secrets.token_urlsafe(24)
+    SESSIONS[sid] = data
+    resp.set_cookie("sid", sid, httponly=True, samesite="strict", max_age=86400)
+
+
+# ---------------- auth ----------------
+class DhanLogin(BaseModel):
+    client_id: str
+    access_token: str
+
+
+@app.post("/api/auth/dhan")
+async def login_dhan(b: DhanLogin, resp: Response):
+    try:
+        prof = await dhan_api.profile(b.access_token)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(401, f"Dhan rejected the token: {e}")
+    new_session(resp, {"dhan": {"client_id": b.client_id, "token": b.access_token}, "kite": None, "demo": False})
+    recorder.start(b.client_id, b.access_token)
+    chain.start(b.client_id, b.access_token)
+    return {"ok": True, "profile": {k: prof.get(k) for k in ("dhanClientId", "tokenValidity", "activeSegment")}}
+
+
+class DhanStart(BaseModel):
+    email: str = ""
+    client_id: str
+
+
+PENDING: dict[str, dict] = {}   # state -> {client_id, created}; single use, 15 min
+
+
+def _purge():
+    now = time.time()
+    for k in [k for k, v in PENDING.items() if now - v["created"] > 900]:
+        PENDING.pop(k, None)
+
+
+@app.post("/api/auth/dhan/start")
+async def dhan_start(b: DhanStart, resp: Response):
+    app_id, secret = os.environ.get("DHAN_APP_ID"), os.environ.get("DHAN_APP_SECRET")
+    if not app_id or not secret:
+        raise HTTPException(501, "DHAN_APP_ID / DHAN_APP_SECRET not configured on the server; use the access-token login instead")
+    if not b.client_id.strip():
+        raise HTTPException(400, "Dhan client ID is required")
+    try:
+        cid = await dhan_api.generate_consent(app_id, secret, b.client_id.strip())
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, str(e))
+    _purge()
+    state = secrets.token_urlsafe(24)
+    PENDING[state] = {"client_id": b.client_id.strip(), "created": time.time()}
+    # Binds the Dhan redirect back to THIS browser (prevents signing you in as someone else's account)
+    resp.set_cookie("dhan_state", state, httponly=True, samesite="lax", max_age=900)
+    return {"url": dhan_api.consent_login_url(cid)}
+
+
+def _login_error(msg: str) -> RedirectResponse:
+    r = RedirectResponse("/#/login?error=" + quote(msg[:200]))
+    r.delete_cookie("dhan_state")
+    return r
+
+
+@app.get("/api/auth/dhan/callback")
+async def dhan_callback(tokenId: str, dhan_state: str | None = Cookie(default=None)):
+    entry = PENDING.pop(dhan_state, None) if dhan_state else None   # single use
+    if not entry or time.time() - entry["created"] > 900:
+        return _login_error("This login link expired or was not started from this browser. Press Login with Dhan again.")
+    try:
+        d = await dhan_api.consume_consent(os.environ.get("DHAN_APP_ID", ""), os.environ.get("DHAN_APP_SECRET", ""), tokenId)
+    except Exception as e:  # noqa: BLE001
+        return _login_error(str(e))
+    got = str(d.get("dhanClientId") or "")
+    if got and got != entry["client_id"]:
+        return _login_error("You signed in to Dhan as a different account than the Client ID entered.")
+    resp = RedirectResponse("/#/dashboard")
+    resp.delete_cookie("dhan_state")
+    new_session(resp, {"dhan": {"client_id": got or entry["client_id"], "token": d["accessToken"]}, "kite": None, "demo": False})
+    recorder.start(got or entry["client_id"], d["accessToken"])
+    chain.start(got or entry["client_id"], d["accessToken"])
+    return resp
+
+
+@app.post("/api/auth/demo")
+async def login_demo(resp: Response):
+    new_session(resp, {"dhan": None, "kite": None, "demo": True})
+    return {"ok": True}
+
+
+@app.post("/api/auth/logout")
+async def logout(resp: Response, sid: str | None = Cookie(default=None)):
+    SESSIONS.pop(sid, None)
+    resp.delete_cookie("sid")
+    return {"ok": True}
+
+
+@app.get("/api/auth/me")
+async def me(s: dict = Depends(session)):
+    return {"dhan": bool(s["dhan"]), "kite": bool(s["kite"]), "demo": s["demo"]}
+
+
+class KiteKeys(BaseModel):
+    api_key: str
+    api_secret: str
+
+
+class KiteSession(KiteKeys):
+    request_token: str
+
+
+@app.post("/api/auth/kite/login-url")
+async def kite_url(b: KiteKeys, s: dict = Depends(session)):
+    return {"url": zerodha.login_url(b.api_key)}
+
+
+@app.post("/api/auth/kite/session")
+async def kite_session(b: KiteSession, s: dict = Depends(session)):
+    try:
+        tok = await zerodha.create_session(b.api_key, b.api_secret, b.request_token)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(400, str(e))
+    s["kite"] = {"api_key": b.api_key, "access_token": tok}
+    return {"ok": True}
+
+
+# ---------------- settings ----------------
+@app.get("/api/settings")
+async def get_settings(s: dict = Depends(session)):
+    return asdict(settings)
+
+
+@app.put("/api/settings")
+async def put_settings(body: dict, s: dict = Depends(session)):
+    global settings
+    if engine and engine.running:
+        raise HTTPException(409, "stop the engine before changing settings")
+    if body.get("paper") is False and body.get("confirm_live") != "LIVE":
+        raise HTTPException(400, 'disabling paper trading requires confirm_live="LIVE"')
+    body.pop("confirm_live", None)
+    if "row_size" in body and not (isinstance(body["row_size"], (int, float)) and body["row_size"] > 0):
+        raise HTTPException(400, "row_size must be a positive number")
+    for k, v in body.items():
+        if hasattr(settings, k):
+            setattr(settings, k, v)
+    settings.of = asdict(OFConfig(**{k: v for k, v in settings.of.items() if k in OFConfig.__dataclass_fields__}))
+    config.save(settings)
+    return asdict(settings)
+
+
+@app.get("/api/instruments/catalog")
+async def inst_catalog(s: dict = Depends(session)):
+    try:
+        return await instruments.catalog()
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"could not load Dhan scrip master: {e}")
+
+
+@app.get("/api/instruments/search")
+async def inst_search(q: str, kind: str = "equity", s: dict = Depends(session)):
+    if kind not in ("equity", "stock_future", "index"):
+        raise HTTPException(400, "kind must be equity | stock_future | index")
+    try:
+        return await instruments.search(q, kind)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"could not load Dhan scrip master: {e}")
+
+
+@app.get("/api/instruments/{underlying}")
+async def get_instruments(underlying: str, s: dict = Depends(session)):
+    if underlying.upper() not in ("NIFTY", "BANKNIFTY", "CRUDEOIL"):
+        raise HTTPException(400, "NIFTY, BANKNIFTY or CRUDEOIL")
+    try:
+        return await instruments.futures(underlying)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(502, f"could not load Dhan scrip master: {e}")
+
+
+# ---------------- engine ----------------
+def pick_broker(s: dict):
+    if settings.paper:
+        return PaperBroker()
+    if settings.broker == "zerodha":
+        if not s["kite"]:
+            raise HTTPException(400, "connect Zerodha Kite first")
+        return KiteBroker(**s["kite"])
+    if not s["dhan"]:
+        raise HTTPException(400, "Dhan login required for live Dhan orders")
+    return DhanBroker(s["dhan"]["client_id"], s["dhan"]["token"])
+
+
+@app.post("/api/engine/start")
+async def start(s: dict = Depends(session)):
+    global stopped_day
+    stopped_day = None
+    return start_engine(s)
+
+
+def start_engine(s: dict) -> dict:
+    global engine, feed_task, engine_day
+    if engine and engine.running:
+        raise HTTPException(409, "already running")
+    simulated = s["demo"] or not s["dhan"]
+    if not simulated and not settings.inst.get("dhan_security_id"):
+        raise HTTPException(400, "select an instrument first")
+    if simulated and not settings.paper:
+        raise HTTPException(400, "demo/simulated feed can only run in paper mode")
+    async def bc(m):
+        if m.get("type") == "event":
+            await db.journal(m, settings.paper)
+        elif m.get("type") == "bar" and not simulated:
+            await db.save_bar(settings.inst["dhan_security_id"], settings.timeframe_sec, m["bar"])
+        await broadcast(m)
+
+    engine = Engine(settings, pick_broker(s), bc, simulated)
+    engine.running = True
+    engine_day = ist(time.time()).strftime("%Y-%m-%d")
+    if simulated:
+        feed_task = asyncio.create_task(simulator.run(engine.on_event, tick=settings.tick))
+    else:
+        d = s["dhan"]
+        feed_task = asyncio.create_task(dhan_feed.run(d["client_id"], d["token"], settings.inst["dhan_security_id"],
+                                                       settings.inst["dhan_segment"], engine.on_event))
+    return engine.status()
+
+
+@app.post("/api/engine/stop")
+async def stop(flatten: bool = True, s: dict = Depends(session)):
+    global feed_task, stopped_day
+    if engine and engine.running:
+        stopped_day = ist(time.time()).strftime("%Y-%m-%d")
+        if flatten:
+            await engine.flatten("engine_stop")
+        engine.running = False
+    if feed_task:
+        feed_task.cancel()
+        feed_task = None
+    return engine.status() if engine else {"running": False}
+
+
+# ---- automatic start at 09:00 IST (paper mode only) -------------------
+def auto_start_day(ts: float, underlying: str) -> str | None:
+    """Today's IST date if the engine should be running now, else None."""
+    t = ist(ts)
+    end = "23:55" if underlying == "CRUDEOIL" else "15:30"
+    return t.strftime("%Y-%m-%d") if t.weekday() < 5 and "09:00" <= t.strftime("%H:%M") < end else None
+
+
+async def auto_start():
+    day = auto_start_day(time.time(), settings.underlying)
+    if not day or not settings.paper or stopped_day == day:
+        return
+    if engine and engine.running and not engine.simulated and engine_day == day:
+        return
+    s = next((x for x in reversed(list(SESSIONS.values())) if x["dhan"]), None)  # latest Dhan login
+    if not s:
+        return
+    futs = await instruments.futures(settings.underlying)
+    if futs and settings.inst.get("dhan_security_id") not in [f["dhan_security_id"] for f in futs]:  # expired: roll on
+        f = futs[0]
+        settings.lot_size, settings.multiplier, settings.tick = f["lot_size"], f["multiplier"], f["tick"]
+        settings.inst = {"instrument": f["instrument_name"], **{k: f[k] for k in ("dhan_security_id", "dhan_segment", "kite_symbol", "kite_exchange")}}
+        config.save(settings)
+    if engine and engine.running:  # yesterday's run or a demo run
+        await engine.flatten("new_day")
+        engine.running = False
+        feed_task.cancel()
+    start_engine(s)
+    print(f"engine auto-started: {settings.underlying} (paper)", flush=True)
+
+
+async def auto_start_loop():
+    while True:
+        try:
+            await auto_start()
+        except Exception as e:  # noqa: BLE001
+            print("auto-start:", type(e).__name__, e, flush=True)
+        await asyncio.sleep(20)
+
+
+@app.post("/api/engine/flatten")
+async def flatten(s: dict = Depends(session)):
+    if engine:
+        await engine.flatten("manual")
+    return engine.status() if engine else {"running": False}
+
+
+@app.get("/api/engine/status")
+async def status(s: dict = Depends(session)):
+    return engine.status() if engine else {"running": False, "paper": settings.paper}
+
+
+@app.get("/api/journal")
+async def get_journal(s: dict = Depends(session)):
+    return await db.recent_journal()
+
+
+@app.get("/api/engine/verify")
+async def verify_data(s: dict = Depends(session)):
+    """Compare today's recorded footprint bars with Dhan's official candles."""
+    if not s["dhan"]:
+        raise HTTPException(400, "Dhan login required")
+    sec, tf = settings.inst.get("dhan_security_id"), settings.timeframe_sec
+    midnight_ist = int((time.time() + 19800) // 86400 * 86400 - 19800)
+    bars = await db.load_bars(sec, tf, midnight_ist)
+    if not bars:
+        raise HTTPException(404, "no recorded bars yet: let the engine run for at least two full bars")
+    day = datetime.utcfromtimestamp(midnight_ist + 19800).strftime("%Y-%m-%d")
+    try:
+        r = await dhan_api.intraday_history(s["dhan"]["client_id"], s["dhan"]["token"], sec, settings.inst["dhan_segment"],
+                                            settings.inst.get("instrument", "FUTIDX"), 1,
+                                            f"{day} 09:00:00", f"{day} 23:59:00")
+    except httpx.HTTPError as e:
+        raise HTTPException(502, f"Dhan history request failed: {type(e).__name__}")
+    m1 = pd.DataFrame({k: r.get(k, []) for k in ("open", "high", "low", "close", "volume")}).assign(ts=r.get("timestamp", []))
+    return compare(bars, m1, tf, settings.tick)
+
+
+@app.websocket("/ws/live")
+async def ws_live(ws: WebSocket):
+    if ws.cookies.get("sid") not in SESSIONS:
+        await ws.close(code=4401)
+        return
+    await ws.accept()
+    clients.add(ws)
+    try:
+        while True:
+            await ws.receive_text()
+    except WebSocketDisconnect:
+        pass
+    finally:
+        clients.discard(ws)
+
+
+# ---------------- recorded history ----------------
+@app.get("/api/recorder/status")
+async def recorder_status(s: dict = Depends(session)):
+    return {**recorder.status(), "chain": chain.status()}
+
+
+@app.get("/api/history/days")
+async def history_days(s: dict = Depends(session)):
+    return await db.recorded_days()
+
+
+@app.get("/api/history/bars")
+async def history_bars(security_id: str, day: str, tf: int = 300, row: float = 10.0, s: dict = Depends(session)):
+    if tf not in (60, 180, 300, 900) or row <= 0:
+        raise HTTPException(400, "tf must be 60, 180, 300 or 900 and row must be positive")
+    try:
+        start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() - 19800  # IST midnight
+    except ValueError:
+        raise HTTPException(400, "day must be YYYY-MM-DD")
+    ticks = await db.load_ticks(security_id, start, start + 86400)
+    cfg = OFConfig(**settings.of)
+    def build():
+        h = build_history(ticks, tf, row, cfg.imb_ratio, cfg.min_level_vol)
+        return {**h, "signals": auction.run(h["bars"], row, tf, cfg, time.time())}
+    return await asyncio.to_thread(build)
+
+
+# ---------------- backtest ----------------
+class BacktestReq(BaseModel):
+    strategy: str
+    grid: dict = {}
+    source: str = "synthetic"      # synthetic | dhan
+    security_id: str = ""
+    segment: str = "NSE_FNO"
+    instrument: str = "FUTIDX"
+    interval: int = 5
+    days: int = 30
+    qty: int = 75
+    cost: float = 0.0
+
+
+@app.get("/api/backtest/strategies")
+async def strategies(s: dict = Depends(session)):
+    return {"strategies": {k: {"label": v["label"], "params": v["params"]} for k, v in STRATEGIES.items()}, "common": COMMON}
+
+
+async def load_candles(b: BacktestReq, s: dict) -> pd.DataFrame:
+    if b.source == "synthetic":
+        return btdata.synthetic(b.days, b.interval)
+    if not s["dhan"]:
+        raise HTTPException(400, "Dhan login required for historical data")
+    to = datetime.now()
+    start = to - timedelta(days=b.days)
+    cached = await db.load_candles(b.security_id, b.segment, b.interval, start, to)
+    # Cache hit if it already covers the window (within 4 days tolerance for weekends/holidays)
+    if not cached.empty and cached.index[0] <= start + timedelta(days=4) and cached.index[-1] >= to - timedelta(days=4):
+        return cached
+    frames, cur = [], start
+    while cur < to:
+        end = min(cur + timedelta(days=30), to)
+        r = await dhan_api.intraday_history(s["dhan"]["client_id"], s["dhan"]["token"], b.security_id, b.segment,
+                                            b.instrument, b.interval, cur.strftime("%Y-%m-%d %H:%M:%S"), end.strftime("%Y-%m-%d %H:%M:%S"))
+        if r.get("close"):
+            frames.append(pd.DataFrame({k: r[k] for k in ("open", "high", "low", "close", "volume")}).assign(ts=r["timestamp"]))
+        cur = end
+    if not frames:
+        raise HTTPException(404, "no candles returned")
+    df = pd.concat(frames).drop_duplicates("ts").sort_values("ts")
+    df.index = pd.to_datetime(df["ts"], unit="s") + pd.Timedelta(hours=5, minutes=30)  # epoch -> IST wall clock
+    df = df.drop(columns="ts")
+    await db.save_candles(b.security_id, b.segment, b.interval, df)
+    return df
+
+
+@app.post("/api/backtest/run")
+async def backtest(b: BacktestReq, s: dict = Depends(session)):
+    try:
+        df = await load_candles(b, s)
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(502, f"Dhan history request failed: {e.response.status_code} {e.response.text[:200]}")
+    except httpx.HTTPError as e:
+        raise HTTPException(502, f"could not reach Dhan: {type(e).__name__}")
+    try:
+        res = await asyncio.to_thread(run_grid, df, b.strategy, b.grid, b.qty, b.cost,
+                                      squareoff_minute=23 * 60 + 15 if b.segment == "MCX_COMM" else 15 * 60 + 15)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    return {"candles": len(df), "from": df.index[0].isoformat(), "to": df.index[-1].isoformat(), "combos": len(res), "results": res}
