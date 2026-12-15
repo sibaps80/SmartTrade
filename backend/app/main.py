@@ -34,6 +34,7 @@ app = FastAPI(title="Smart Trader")
 async def _startup():
     await db.init()
     app.state.auto = asyncio.create_task(auto_start_loop())
+    app.state.scan = asyncio.create_task(scan_loop())
 
 SESSIONS: dict[str, dict] = {}   # sid -> {dhan:{client_id,token}|None, kite:{...}|None, demo:bool}
 settings = config.load()
@@ -282,7 +283,7 @@ def start_engine(s: dict) -> dict:
         d = s["dhan"]
         feed_task = asyncio.create_task(dhan_feed.run(d["client_id"], d["token"], settings.inst["dhan_security_id"],
                                                        settings.inst["dhan_segment"], engine.on_event))
-    return engine.status()
+    return snapshot()
 
 
 @app.post("/api/engine/stop")
@@ -296,7 +297,49 @@ async def stop(flatten: bool = True, s: dict = Depends(session)):
     if feed_task:
         feed_task.cancel()
         feed_task = None
-    return engine.status() if engine else {"running": False}
+    return snapshot()
+
+
+def snapshot() -> dict:
+    base = engine.status() if engine else {"running": False, "paper": settings.paper}
+    return {**base, "stopped_today": stopped_day == ist(time.time()).strftime("%Y-%m-%d")}
+
+
+# ---- background scan: auction signals for every recorded market ---------
+ROWS = {"NIFTY": 10, "BANKNIFTY": 10, "SENSEX": 20, "CRUDEOIL": 2}
+SIGNALS: dict[str, dict] = {}   # underlying -> {security_id, symbol, row, signals}
+_announced: set = set()
+
+
+async def scan_signals():
+    day = ist(time.time()).strftime("%Y-%m-%d")
+    start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() - 19800
+    cfg, tf = OFConfig(**settings.of), settings.timeframe_sec
+    for d in [d for d in await db.recorded_days() if d["day"] == day]:
+        u = d["underlying"]
+        row = settings.row_size if u == settings.underlying else ROWS[u]
+        ticks = await db.load_ticks(d["security_id"], start, start + 86400)
+        h = await asyncio.to_thread(build_history, ticks, tf, row, cfg.imb_ratio, cfg.min_level_vol)
+        sigs = await asyncio.to_thread(auction.run, h["bars"], row, tf, cfg, time.time())
+        SIGNALS[u] = {"security_id": d["security_id"], "symbol": d["symbol"], "row": row, "signals": sigs}
+        for x in sigs:
+            if (u, x["t"]) not in _announced:
+                _announced.add((u, x["t"]))
+                print(f"signal {u} {'BUY' if x['side'] > 0 else 'SELL'} {x['setup']} @ {x['entry']}", flush=True)
+
+
+async def scan_loop():
+    while True:
+        try:
+            await scan_signals()
+        except Exception as e:  # noqa: BLE001
+            print("signal scan:", type(e).__name__, e, flush=True)
+        await asyncio.sleep(30)
+
+
+@app.get("/api/signals")
+async def get_signals(s: dict = Depends(session)):
+    return SIGNALS
 
 
 # ---- automatic start at 09:00 IST (paper mode only) -------------------
@@ -343,12 +386,12 @@ async def auto_start_loop():
 async def flatten(s: dict = Depends(session)):
     if engine:
         await engine.flatten("manual")
-    return engine.status() if engine else {"running": False}
+    return snapshot()
 
 
 @app.get("/api/engine/status")
 async def status(s: dict = Depends(session)):
-    return engine.status() if engine else {"running": False, "paper": settings.paper}
+    return snapshot()
 
 
 @app.get("/api/journal")

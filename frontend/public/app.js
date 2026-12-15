@@ -9,7 +9,7 @@ async function api(path, method = 'GET', body) {
   if (!r.ok) throw new Error(d.detail || r.statusText);
   return d;
 }
-let ws, state = { settings: null, me: null, status: null, bars: [], tick: null, log: [], ctx: {}, profileBars: [] };
+let ws, state = { settings: null, me: null, status: null, bars: [], tick: null, log: [], ctx: {}, chart: null, sigs: {}, chartU: null };
 
 /* ---------------- router ---------------- */
 async function route() {
@@ -83,13 +83,15 @@ async function dashboard() {
     <div class="card"><h3>Depth ratio (bid/ask)</h3><div class="kpi mono" id="k-dr">–</div></div>
   </div>
   <div class="grid g2">
-    <div class="card"><h3>Footprint · bid × ask (aggressor volume) · day volume profile</h3><canvas id="fp" height="520"></canvas>
+    <div class="card"><h3>Footprint · bid × ask (aggressor volume) · day volume profile</h3>
+      <div class="row" style="margin-bottom:10px;max-width:260px"><div><label>Chart</label><select id="cu">${['NIFTY', 'BANKNIFTY', 'SENSEX', 'CRUDEOIL'].map(u => `<option>${u}</option>`).join('')}</select></div></div>
+      <canvas id="fp" height="520"></canvas>
       <div class="hint mono" id="vp"></div>
-      <h3 style="margin-top:16px">Auction strategy alerts (no orders placed)</h3><div id="sig" class="hint" style="overflow:auto;max-height:240px">No signal yet today.</div>
+      <h3 style="margin-top:16px">Auction strategy alerts · all four markets, checked in the background (no orders placed)</h3><div id="sig" class="hint" style="overflow:auto;max-height:240px">No signal yet today.</div>
       <div class="hint" id="halt"></div></div>
     <div class="grid" style="align-content:start">
       <div class="card"><h3>Engine</h3>
-        <div class="row"><button class="btn sm" id="start">Start</button><button class="btn sm sec" id="stop">Stop</button><button class="btn sm red" id="flat">Flatten</button><button class="btn sm sec" id="verify">Verify data</button></div>
+        <div class="row"><button class="btn sm" id="start" style="display:none">Start</button><button class="btn sm sec" id="stop">Stop</button><button class="btn sm red" id="flat">Flatten</button><button class="btn sm sec" id="verify">Verify data</button></div>
         <div class="hint" id="eng"></div><div id="ver" style="overflow:auto;max-height:260px"></div></div>
       <div class="card"><h3>Settings</h3>
         <div class="row"><div><label>Underlying</label><select id="u"><option>NIFTY</option><option>BANKNIFTY</option><option>CRUDEOIL</option></select></div>
@@ -120,20 +122,26 @@ async function dashboard() {
   if (st.bars) { state.bars = st.bars; state.log = st.log || []; }
   renderStatus({ ticks: 0, ...st });
   connectWs();
-  state.profileBars = []; state.signals = [];
-  renderLog(); drawFootprint(); loadProfile();
+  state.chartU = localStorage.chartU || s.underlying; $('#cu').value = state.chartU;
+  $('#cu').onchange = () => { state.chartU = localStorage.chartU = $('#cu').value; state.chart = null; drawFootprint(); loadChart(); };
+  renderLog(); drawFootprint(); loadChart();
 }
 
-async function loadProfile() {
-  if ($('#eng') && !state.status?.running) { try { const st = await api('/engine/status'); if (st.running) renderStatus({ ticks: 0, ...st }); } catch { /* try again later */ } }
-  const s = state.settings, sec = s?.inst?.dhan_security_id;
-  if (!$('#fp') || !sec || state.me.demo) return;
-  const day = new Date(Date.now() + 19800000).toISOString().slice(0, 10);  // IST date
-  try { const r = await api(`/history/bars?security_id=${sec}&day=${day}&tf=${s.timeframe_sec}&row=${s.row_size}`); state.profileBars = r.bars; state.signals = r.signals || []; drawFootprint();
-    if ($('#sig') && state.signals.length) $('#sig').innerHTML = signalRows(state.signals);
-  } catch { /* keep the last profile */ }
+/* The chart comes from the recorded trades of the chosen market; alerts come from the server's background scan of all four. */
+async function loadChart() {
+  if (!$('#fp')) return;
+  if ($('#eng')) { try { const st = await api('/engine/status'); if (!state.status?.running || !st.running || st.stopped_today !== state.status.stopped_today) renderStatus({ ticks: state.status?.ticks || 0, ...st }); } catch { /* try again later */ } }
+  if (state.me.demo) return;
+  try {
+    state.sigs = await api('/signals');
+    const c = state.sigs[state.chartU], day = new Date(Date.now() + 19800000).toISOString().slice(0, 10);  // IST date
+    state.chart = c ? { row: c.row, bars: (await api(`/history/bars?security_id=${c.security_id}&day=${day}&tf=${state.settings.timeframe_sec}&row=${c.row}`)).bars } : null;
+    const all = Object.entries(state.sigs).flatMap(([u, v]) => v.signals.map(x => ({ ...x, u }))).sort((a, b) => a.t - b.t).slice(-15);
+    if ($('#sig') && all.length) $('#sig').innerHTML = signalRows(all);
+    drawFootprint();
+  } catch { /* keep what is on screen */ }
 }
-setInterval(loadProfile, 30000);
+setInterval(loadChart, 5000);
 
 async function verifyData() {
   const el = $('#ver'); el.textContent = 'Comparing with Dhan candles…';
@@ -148,8 +156,9 @@ async function act(p) { try { $('#serr').textContent = ''; renderStatus({ ticks:
 function renderStatus(st) {
   state.status = st;
   const e = $('#eng'); if (!e) return;
-  $('#start').disabled = !!st.running;
-  if (!st.running) { e.textContent = state.settings.paper ? 'Stopped · starts by itself at 09:00 IST after a Dhan login, unless you pressed Stop today (then use Start)' : 'Stopped · LIVE mode never starts by itself: press Start'; return; }
+  // Start is only needed in demo, in LIVE mode (never automatic) or after pressing Stop today
+  $('#start').style.display = !st.running && (state.me.demo || !st.paper || st.stopped_today) ? '' : 'none';
+  if (!st.running) { e.textContent = !st.paper ? 'Stopped · LIVE mode never starts by itself: press Start' : st.stopped_today ? 'Stopped by you for today · press Start to resume' : state.me.demo ? 'Stopped · press Start' : 'Starts by itself in trading hours once you are logged in with Dhan'; return; }
   const feed = Object.entries(st.feed || {}).map(([n, f]) => `<div class="${f.state === 'error' ? 'sell' : ''}">${n} feed: ${esc(f.state)}${f.detail ? ' · ' + esc(f.detail) : ''}</div>`).join('');
   e.innerHTML = `Running · ${st.simulated ? 'simulated feed' : 'Dhan live feed'} · orders → ${st.paper ? 'paper' : esc(st.broker)}<div>ticks received: <b id="ticks">${st.ticks || 0}</b></div>${feed}`;
 }
@@ -240,8 +249,8 @@ function volumeProfile(bars, step) {
   }
   return { rows, max, lo, hi, pocK: poc, poc: poc * step, val: lo * step, vah: (hi + 1) * step };
 }
-const signalRows = list => `<table><tr><th>Time</th><th>Signal</th><th>Setup</th><th>Entry</th><th>Stop</th><th>Target</th><th>Result</th></tr>${list.slice().reverse().map(x =>
-  `<tr><td>${new Date(x.t * 1000).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' })}</td><td class="${x.side > 0 ? 'buy' : 'sell'}"><b>${x.side > 0 ? 'BUY' : 'SELL'}</b></td><td>${x.setup}</td><td>${fmt(x.entry)}</td><td>${fmt(x.stop)}</td><td>${fmt(x.target)}</td><td class="${x.r >= 0 ? 'buy' : 'sell'}">${x.result} ${x.r > 0 ? '+' : ''}${x.r}R</td></tr>`).join('')}</table>`;
+const signalRows = list => `<table><tr><th>Time</th>${list[0]?.u ? '<th>Market</th>' : ''}<th>Signal</th><th>Setup</th><th>Entry</th><th>Stop</th><th>Target</th><th>Result</th></tr>${list.slice().reverse().map(x =>
+  `<tr><td>${new Date(x.t * 1000).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' })}</td>${x.u ? `<td>${x.u}</td>` : ''}<td class="${x.side > 0 ? 'buy' : 'sell'}"><b>${x.side > 0 ? 'BUY' : 'SELL'}</b></td><td>${x.setup}</td><td>${fmt(x.entry)}</td><td>${fmt(x.stop)}</td><td>${fmt(x.target)}</td><td class="${x.r >= 0 ? 'buy' : 'sell'}">${x.result} ${x.r > 0 ? '+' : ''}${x.r}R</td></tr>`).join('')}</table>`;
 const profileText = p => `POC ${fmt(p.poc)} · VAH ${fmt(p.vah)} · VAL ${fmt(p.val)}`;
 /* histogram against the right edge (rows inside the value area darker) + POC / VAH / VAL lines */
 function drawProfile(g, p, step, yOf, right, width, lineFrom, maxY) {
@@ -262,11 +271,15 @@ function drawProfile(g, p, step, yOf, right, width, lineFrom, maxY) {
 /* Footprint renderer: last N bars (+ forming bar), price rows, "sell x buy" cells */
 function drawFootprint() {
   const cv = $('#fp'); if (!cv) return;
-  const bars = [...state.bars]; if (state.tick?.bar) bars.push(state.tick.bar);
-  const prof = volumeProfile(state.profileBars, state.settings.row_size);
-  if ($('#vp')) $('#vp').textContent = prof ? 'Recorded today: ' + profileText(prof) : 'Volume profile appears once today\'s trades for this contract are recorded.';
-  renderFootprint(cv, bars, state.settings.row_size, state.tick?.pos, prof,  // same rows the backend uses for imbalances
-    state.status?.running ? 'Waiting for the first tick (market hours 09:15–15:30 IST). See Engine panel for feed status.' : 'Start the engine to see live footprint bars');
+  if (state.me.demo) {  // simulated feed: no recorded data, draw the engine's own bars
+    const bars = [...state.bars]; if (state.tick?.bar) bars.push(state.tick.bar);
+    return renderFootprint(cv, bars, state.settings.row_size, state.tick?.pos, null, 'Start the engine to see simulated footprint bars');
+  }
+  const c = state.chart, bars = c ? [...c.bars] : [], step = c ? c.row : state.settings.row_size;
+  const prof = volumeProfile(bars, step);
+  if ($('#vp')) $('#vp').textContent = prof ? `${state.chartU} today: ${profileText(prof)}` : '';
+  renderFootprint(cv, bars, step, state.settings.underlying === state.chartU ? state.tick?.pos : null, prof,
+    c ? 'No trades recorded yet today for this market (see History → Recorder).' : 'Nothing recorded yet: log in with Dhan so the recorder can start.');
 }
 function renderFootprint(cv, bars, step, pos, prof, emptyText) {
   const dpr = devicePixelRatio || 1, W = cv.clientWidth, H = 520;
