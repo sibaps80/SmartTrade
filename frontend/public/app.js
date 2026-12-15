@@ -85,7 +85,7 @@ async function dashboard() {
   <div class="grid g2">
     <div class="card"><h3>Footprint · bid × ask (aggressor volume) · day volume profile</h3>
       <div class="row" style="margin-bottom:10px;max-width:260px"><div><label>Chart</label><select id="cu">${['NIFTY', 'BANKNIFTY', 'SENSEX', 'CRUDEOIL'].map(u => `<option>${u}</option>`).join('')}</select></div></div>
-      <canvas id="fp" height="520"></canvas>
+      ${fpControls()}<canvas id="fp" height="520"></canvas>
       <div class="hint mono" id="vp"></div>
       <h3 style="margin-top:16px">Auction strategy alerts · all four markets, checked in the background (no orders placed)</h3><div id="sig" class="hint" style="overflow:auto;max-height:240px">No signal yet today.</div>
       <div class="hint" id="halt"></div></div>
@@ -123,6 +123,7 @@ async function dashboard() {
   renderStatus({ ticks: 0, ...st });
   connectWs();
   state.chartU = localStorage.chartU || s.underlying; $('#cu').value = state.chartU;
+  wireFp(drawFootprint);
   $('#cu').onchange = () => { state.chartU = localStorage.chartU = $('#cu').value; state.chart = null; drawFootprint(); loadChart(); };
   renderLog(); drawFootprint(); loadChart();
 }
@@ -281,16 +282,34 @@ function drawFootprint() {
   renderFootprint(cv, bars, step, state.settings.underlying === state.chartU ? state.tick?.pos : null, prof,
     c ? 'No trades recorded yet today for this market (see History → Recorder).' : 'Nothing recorded yet: log in with Dhan so the recorder can start.');
 }
+/* View of the footprint: how many candles are shown (0 = fit the width) and whether the price axis is stretched to include the whole value area */
+let fpView = JSON.parse(localStorage.fpView || '{"n":0,"full":false}');
+const fpCount = (bw, len = Infinity) => Math.min(len, fpView.n || Math.max(3, Math.floor(bw / 110)));
+const fpControls = () => `<div class="row" style="margin-bottom:10px"><button class="btn sm sec" data-z="in">+ Zoom in</button><button class="btn sm sec" data-z="out">− Zoom out</button><button class="btn sm sec" data-z="auto">Fit candles</button><button class="btn sm sec" data-z="full">${fpView.full ? 'Fit price to candles' : 'Show full value area'}</button></div>`;
+function wireFp(redraw) {
+  document.querySelectorAll('[data-z]').forEach(b => b.onclick = () => {
+    const cv = $('#fp') || $('#hfp'), cur = fpView.n || Math.max(3, Math.floor((cv.clientWidth - 90) / 110)), z = b.dataset.z;
+    if (z === 'in') fpView.n = Math.max(3, Math.round(cur * 0.7));
+    else if (z === 'out') fpView.n = Math.min(80, Math.round(cur * 1.4) + 1);
+    else if (z === 'auto') fpView.n = 0;
+    else fpView.full = !fpView.full;
+    localStorage.fpView = JSON.stringify(fpView);
+    if (z === 'full') b.textContent = fpView.full ? 'Fit price to candles' : 'Show full value area';
+    redraw();
+  });
+}
 function renderFootprint(cv, bars, step, pos, prof, emptyText) {
-  const dpr = devicePixelRatio || 1, W = cv.clientWidth, H = 520;
-  cv.width = W * dpr; cv.height = H * dpr;
-  const g = cv.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
+  const dpr = devicePixelRatio || 1, W = cv.clientWidth;
+  const size = H => { cv.width = W * dpr; cv.height = H * dpr; cv.style.height = H + 'px'; const g = cv.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, W, H); return g; };
   const pw = prof ? 90 : 0, bw = W - pw;  // right strip for the volume profile
-  const n = Math.min(bars.length, Math.max(3, Math.floor(bw / 110))); const vis = bars.slice(-n);
-  if (!vis.length) { g.fillStyle = '#667085'; g.font = '14px sans-serif'; g.fillText(emptyText, 20, 40); return; }
+  const n = fpCount(bw, bars.length); const vis = bars.slice(-n);
+  if (!vis.length) { const g = size(520); g.fillStyle = '#667085'; g.font = '14px sans-serif'; g.fillText(emptyText, 20, 40); return; }
   const rowKey = p => Math.floor(p / step + 1e-6);
-  const top = Math.max(...vis.map(b => rowKey(b.h))), bot = Math.min(...vis.map(b => rowKey(b.l)));
-  const rows = top - bot + 1, rh = Math.min(44, (H - 60) / rows), cw = bw / n;
+  let top = Math.max(...vis.map(b => rowKey(b.h))), bot = Math.min(...vis.map(b => rowKey(b.l)));
+  if (fpView.full && prof) { top = Math.max(top, prof.hi); bot = Math.min(bot, prof.lo); }  // so VAH / VAL are on the chart
+  const rows = top - bot + 1, rh = fpView.full ? 16 : Math.min(44, 460 / rows), cw = bw / n;
+  const H = fpView.full ? Math.max(520, rows * rh + 80) : 520, g = size(H);
+  const labels = rh >= 11 && cw >= 64, pad = cw >= 64 ? 4 : 1;  // numbers only when they fit
   const rowOf = p => top - rowKey(p);
   const yOf = p => ((top + 1) * step - p) / step * rh;  // exact price position
   g.font = '11px ui-monospace,Menlo,monospace'; g.textBaseline = 'middle';
@@ -302,19 +321,21 @@ function renderFootprint(cv, bars, step, pos, prof, emptyText) {
     const pocR = b.poc != null ? rowOf(b.poc) : -1;
     for (const [r, [sv, bv]] of Object.entries(agg)) {
       const y = r * rh, a = (sv + bv) / maxv;
-      g.fillStyle = `rgba(42,91,215,${0.08 + a * 0.3})`; g.fillRect(x + 4, y + 1, cw - 8, rh - 2);
-      if (+r === pocR) { g.strokeStyle = '#f59e0b'; g.lineWidth = 1.5; g.strokeRect(x + 4, y + 1, cw - 8, rh - 2); }
+      g.fillStyle = `rgba(42,91,215,${0.08 + a * 0.3})`; g.fillRect(x + pad, y + 1, cw - 2 * pad, rh - 2);
+      if (+r === pocR) { g.strokeStyle = '#f59e0b'; g.lineWidth = 1.5; g.strokeRect(x + pad, y + 1, cw - 2 * pad, rh - 2); }
+      if (!labels) { if (sellI.has(+r) || buyI.has(+r)) { g.fillStyle = sellI.has(+r) ? '#d93025' : '#0f9d58'; g.fillRect(x + pad, y + 1, 3, rh - 2); } continue; }
       g.fillStyle = sellI.has(+r) ? '#d93025' : '#344054'; g.textAlign = 'right'; g.fillText(fmt(sv, 0), x + cw / 2 - 4, y + rh / 2);
       g.fillStyle = buyI.has(+r) ? '#0f9d58' : '#344054'; g.textAlign = 'left'; g.fillText(fmt(bv, 0), x + cw / 2 + 4, y + rh / 2);
     }
     g.fillStyle = b.c >= b.o ? '#0f9d58' : '#d93025'; g.fillRect(x + 1, Math.min(yOf(b.o), yOf(b.c)), 3, Math.max(2, Math.abs(yOf(b.c) - yOf(b.o))));
+    if (cw < 64) return;
     g.textAlign = 'center'; g.fillStyle = b.delta >= 0 ? '#0f9d58' : '#d93025'; g.fillText('Δ ' + fmt(b.delta, 0), x + cw / 2, H - 38);
     g.fillStyle = '#667085'; g.fillText('CVD ' + fmt(b.cvd, 0), x + cw / 2, H - 20); g.fillText('V ' + fmt(b.volume, 0), x + cw / 2, H - 4);
   });
   if (prof) drawProfile(g, prof, step, yOf, W - 2, pw - 6, 0, rows * rh);
   g.fillStyle = '#667085'; g.textAlign = 'right'; g.textBaseline = 'middle'; g.font = '11px ui-monospace,Menlo,monospace';
   if (pos) for (const [lbl, px, col] of [['SL', pos.sl, '#d93025'], ['TP', pos.tp, '#0f9d58'], ['ENTRY', pos.entry, '#2a5bd7']]) {
-    const y = yOf(px); if (y < 0 || y > H - 60) continue;
+    const y = yOf(px); if (y < 0 || y > rows * rh) continue;
     g.strokeStyle = col; g.setLineDash([5, 4]); g.beginPath(); g.moveTo(0, y); g.lineTo(W, y); g.stroke(); g.setLineDash([]); g.fillStyle = col; g.fillText(lbl, W - 4, y - 6);
   }
 }
@@ -337,7 +358,8 @@ async function historyView() {
     <div class="hint" id="hsum"></div><div class="err" id="herr"></div></div>
   <div class="card" style="margin-bottom:16px"><h3>Price (OHLC), volume and volume profile · click a candle to see the day up to that point</h3><canvas id="hc" height="300"></canvas><div class="hint mono" id="hvp"></div><div class="hint mono" id="hinfo"></div></div>
   <div class="card" style="margin-bottom:16px"><h3>Auction strategy signals for this day</h3><div class="hint" id="hsig"></div></div>
-  <div class="card"><h3>Footprint · bid × ask</h3><canvas id="hfp" height="520"></canvas></div>`;
+  <div class="card"><h3>Footprint · bid × ask</h3>${fpControls()}<canvas id="hfp" height="520"></canvas></div>`;
+  wireFp(drawHistory);
   const fillDays = () => {
     const rows = hist.days.filter(d => d.underlying === $('#hu').value);
     $('#hd').innerHTML = rows.map(d => `<option value="${d.day}">${d.day} · ${esc(d.symbol)}</option>`).join('');
@@ -382,8 +404,8 @@ function drawHistory() {
   const dpr = devicePixelRatio || 1, W = cv.clientWidth, H = 300, ph = 220;
   cv.width = W * dpr; cv.height = H * dpr;
   const g = cv.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
-  const fw = $('#hfp'), shown = Math.max(3, Math.floor(fw.clientWidth / 110));
-  const prof = volumeProfile(hist.bars.slice(0, hist.end), hist.row);
+  const fw = $('#hfp'), prof = volumeProfile(hist.bars.slice(0, hist.end), hist.row);
+  const shown = fpCount(fw.clientWidth - (prof ? 90 : 0));
   renderFootprint(fw, hist.bars.slice(0, hist.end).slice(-shown), hist.row, null, prof, 'No data');
   const n = hist.bars.length;
   $('#hvp').textContent = prof ? `Up to ${istTime(hist.bars[hist.end - 1].t)} candle: ${profileText(prof)}` : '';
