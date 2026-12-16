@@ -1,8 +1,9 @@
 import asyncio
 import json
 
-import httpx
 import pytest
+from pydantic_ai.messages import ModelResponse, TextPart
+from pydantic_ai.models.function import FunctionModel
 
 from app import advisor
 
@@ -12,20 +13,20 @@ BARS = [{"t": 1_700_000_000 - 300 * i, "o": 25800, "h": 25820, "l": 25790, "c": 
          "cvd": -50000 - i, "buy_imb": [], "sell_imb": [25800.0]} for i in range(6)]
 
 
-def client(reply, seen=None):
-    def handler(req):
+def model(content, seen=None):
+    """A stand-in for the Ollama model: answers with the given text and records what it was sent."""
+    def fn(messages, info):
         if seen is not None:
-            seen.append(json.loads(req.content))
-        return reply(req)
-    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+            seen.append(messages)
+        return ModelResponse(parts=[TextPart(content)])
+    return FunctionModel(fn)
 
 
-def ok(content):
-    return lambda req: httpx.Response(200, json={"message": {"content": content}})
-
-
-def run(coro):
-    return asyncio.run(coro)
+def ask(content, bars, sig=SIG, seen=None):
+    async def go():
+        with advisor.agent().override(model=model(content, seen)):
+            return await advisor.ask("NIFTY", sig, bars)
+    return asyncio.run(go())
 
 
 def strong_bars():
@@ -60,35 +61,44 @@ def test_responsive_setup_expects_delta_against_the_trade():
 
 
 def test_verdict_comes_from_the_rules_not_from_the_model():
-    async def go(action, bars):
-        body = json.dumps({"action": action, "reasoning": "x"})
-        async with client(ok(body)) as c:
-            return await advisor.ask(c, "NIFTY", SIG, bars)
-    r = run(go("SELL", BARS))            # model says SELL but the rules FAIL: still rejected
+    r = ask(json.dumps({"action": "SELL", "reasoning": "x"}), BARS)            # model says SELL but the rules FAIL: still rejected
     assert r["verdict"] == "reject" and r["action"] == "SELL"
-    r = run(go("HOLD", strong_bars()))   # model says HOLD but every rule passes: still confirmed
+    r = ask(json.dumps({"action": "HOLD", "reasoning": "x"}), strong_bars())   # model says HOLD but every rule passes: still confirmed
     assert r["verdict"] == "confirm" and r["action"] == "HOLD"
 
 
-def test_request_is_schema_constrained_and_deterministic():
+def test_the_model_gets_the_instructions_and_the_measured_rules():
     seen = []
-    async def go():
-        async with client(ok('{"action":"HOLD","reasoning":"x"}'), seen) as c:
-            await advisor.ask(c, "NIFTY", SIG, BARS)
-    run(go())
-    body = seen[0]
-    assert body["format"]["properties"]["action"] and body["options"]["temperature"] == 0 and body["stream"] is False
+    ask('{"action":"HOLD","reasoning":"Rule 1 FAIL"}', BARS, seen=seen)
+    request = seen[0][-1]
+    assert "strict orderflow trade checker" in request.instructions
+    assert "Rules:" in request.parts[0].content and "1. FAIL: signal candle delta" in request.parts[0].content
 
 
-@pytest.mark.parametrize("reply", [
-    ok("not json"),
-    ok('{"action":"MAYBE","confidence":50,"reasoning":"x"}'),
-    ok('{"action":"BUY"}'),
-    lambda req: httpx.Response(404, json={"error": "model not found"}),
-])
-def test_bad_answers_raise_so_no_opinion_is_recorded(reply):
-    async def go():
-        async with client(reply) as c:
-            await advisor.ask(c, "NIFTY", SIG, BARS)
+def test_the_explanation_names_the_rules():
+    r = ask('{"action":"HOLD","reasoning":"Rule 3 FAIL: no imbalance"}', BARS)
+    assert r["reasoning"] == "Rule 3 (imbalanced row) FAIL: no imbalance"
+
+
+@pytest.mark.parametrize("content", ["not json", '{"action":"MAYBE","reasoning":"x"}', '{"action":"BUY"}'])
+def test_bad_answers_raise_so_no_opinion_is_recorded(content):
     with pytest.raises(Exception):
-        run(go())
+        ask(content, BARS)
+
+
+def test_rules_are_numbered_and_the_explanation_names_them():
+    p = advisor.build_prompt("NIFTY", SIG, BARS)
+    assert "1. FAIL: signal candle delta" in p and "\n4. PASS: previous candle" in p
+    assert advisor.name_rules("Rule 3 FAIL, no imbalance; Rule 1 PASS", SIG, BARS) == \
+        "Rule 3 (imbalanced row) FAIL, no imbalance; Rule 1 (delta at least 25%) PASS"
+    assert advisor.name_rules("Rule 9 is odd, Rule 2 (x) stays", SIG, BARS) == "Rule 9 is odd, Rule 2 (x) stays"
+
+
+def test_divergence_signal_has_its_own_rules():
+    sig = {"t": 1, "side": -1, "setup": "delta divergence at high", "entry": 106, "stop": 109, "target": 102.5, "val": 101, "poc": 102.5,
+           "vah": 105, "depth": None, "divergence": {"extreme": 108, "cvd": 600, "prev_extreme": 106.5, "prev_cvd": 1000}}
+    bars = [{"t": 0, "o": 107, "h": 107, "l": 105.5, "c": 106, "volume": 195, "delta": -85, "cvd": 515, "buy_imb": [], "sell_imb": []}]
+    p = advisor.build_prompt("NIFTY", sig, bars)
+    assert "1. PASS: price made a new high" in p and "2. PASS: CVD did not follow: it is lower" in p and "CVD 600 vs 1,000" in p
+    assert advisor.rule_verdict(sig, bars) == "confirm"
+    assert advisor.rule_verdict(dict(sig, divergence=dict(sig["divergence"], cvd=1200)), bars) == "reject"

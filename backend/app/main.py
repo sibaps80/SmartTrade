@@ -317,17 +317,16 @@ _queued: set = set()   # (security_id, signal time) already sent to the advisor,
 
 async def advisor_loop():
     """One signal at a time to the local model; a failure is retried after a minute."""
-    async with httpx.AsyncClient(timeout=180) as client:
-        while True:
-            u, sid, sig, bars = await ADVICE_Q.get()
-            try:
-                r = await advisor.ask(client, u, sig, bars)
-                await db.save_check(sid, sig["t"], r)
-                print(f"advisor {u} {sig['setup']} -> {r['verdict']} ({r['action']}; rules alone: {r['rule']}) {r['reasoning']} [{r['ms']} ms]", flush=True)
-            except Exception as e:  # noqa: BLE001
-                print("advisor:", type(e).__name__, e, flush=True)
-                _queued.discard((sid, sig["t"]))
-                await asyncio.sleep(60)
+    while True:
+        u, sid, sig, bars = await ADVICE_Q.get()
+        try:
+            r = await advisor.ask(u, sig, bars)
+            await db.save_check(sid, sig["t"], r)
+            print(f"advisor {u} {sig['setup']} -> {r['verdict']} ({r['action']}; rules alone: {r['rule']}) {r['reasoning']} [{r['ms']} ms]", flush=True)
+        except Exception as e:  # noqa: BLE001
+            print("advisor:", type(e).__name__, e, flush=True)
+            _queued.discard((sid, sig["t"]))
+            await asyncio.sleep(60)
 
 
 async def scan_signals():

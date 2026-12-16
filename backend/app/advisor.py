@@ -6,13 +6,19 @@ facts as a second opinion and explains it in a sentence; when its answer disagre
 (A 3B model confirmed signals whose rules had FAILED, so it is not allowed to decide.)
 """
 import os
+import re
 import time
+from functools import lru_cache
 from typing import Literal
 
-import httpx
-from pydantic import BaseModel
+os.environ.setdefault("PYDANTIC_AI_NO_BANNER", "1")          # no banner, no daily update check to the internet
+os.environ.setdefault("PYDANTIC_AI_NO_VERSION_CHECK", "1")
+from pydantic import BaseModel  # noqa: E402
+from pydantic_ai import Agent, NativeOutput  # noqa: E402
+from pydantic_ai.models.openai import OpenAIChatModel  # noqa: E402
+from pydantic_ai.providers.openai import OpenAIProvider  # noqa: E402
 
-OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://ollama:11434")
+OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://ollama:11434")  # PydanticAI talks to Ollama's OpenAI-compatible /v1 endpoint
 MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2:3b")
 ENABLED = os.environ.get("ADVISOR", "on").lower() != "off"
 
@@ -29,15 +35,15 @@ Do not recalculate anything and do not use outside knowledge.
 DECISION:
 - If every rule line is PASS, answer the proposed side (BUY or SELL).
 - If any rule line is FAIL, answer HOLD.
-Reasoning: one short sentence, at most 15 words, with the key numbers. If a rule failed, start with that rule. Use only numbers that appear below."""
+Reasoning: one short sentence, at most 15 words, with the key numbers. Refer to a rule as the word Rule and its number. If a rule failed, start with that rule. Use only numbers that appear below."""
 
 
 def _hm(t: float) -> str:
     return time.strftime("%H:%M", time.gmtime(t + 19800))
 
 
-def rule_checks(sig: dict, bars: list[dict]) -> list[tuple[str, bool, str]]:
-    """The rules for the signal's setup, each measured on the last candles: (name, passed, the numbers)."""
+def rule_checks(sig: dict, bars: list[dict]) -> list[tuple[str, str, bool, str]]:
+    """The rules for the signal's setup, each measured on the last candles: (short name, rule, passed, the numbers)."""
     side, b = sig["side"], bars[-1]
     word = "BUY" if side > 0 else "SELL"
     delta_pct = b["delta"] / (b["volume"] or 1) * 100
@@ -45,48 +51,65 @@ def rule_checks(sig: dict, bars: list[dict]) -> list[tuple[str, bool, str]]:
     cvd_move = b["cvd"] - base["cvd"]
     avg_vol = sum(x["volume"] for x in bars[-4:]) / len(bars[-4:])
     risk, reward = abs(sig["entry"] - sig["stop"]), abs(sig["target"] - sig["entry"])
+    rr = ("reward is at least as far as the stop", reward >= risk, f"reward/risk {reward / risk:.1f}")
     if sig["setup"] == "breakout from value":
         imb = len(b["buy_imb"] if side > 0 else b["sell_imb"])
         prev = bars[-2] if len(bars) > 1 else None
         prev_pct = prev["delta"] / (prev["volume"] or 1) * 100 if prev else 0
         return [
-            (f"signal candle delta supports {word} and is at least 25% of its volume", delta_pct * side >= 25, f"delta {delta_pct:+.0f}% of volume"),
-            (f"CVD over the last 3 candles moves in the {word} direction", cvd_move * side > 0, f"CVD change {cvd_move:+,.0f}"),
-            (f"at least 1 imbalanced row on the {word} side", imb >= 1, f"{imb} imbalanced rows"),
-            ("previous candle shows no heavy delta against the trade", prev_pct * side > -25, f"previous candle delta {prev_pct:+.0f}%"),
+            ("delta at least 25%", f"signal candle delta supports {word} and is at least 25% of its volume", delta_pct * side >= 25, f"delta {delta_pct:+.0f}% of volume"),
+            ("CVD direction", f"CVD over the last 3 candles moves in the {word} direction", cvd_move * side > 0, f"CVD change {cvd_move:+,.0f}"),
+            ("imbalanced row", f"at least 1 imbalanced row on the {word} side", imb >= 1, f"{imb} imbalanced rows"),
+            ("previous candle", "previous candle shows no heavy delta against the trade", prev_pct * side > -25, f"previous candle delta {prev_pct:+.0f}%"),
+        ]
+    if sig["setup"].startswith("delta divergence"):
+        dv, kind = sig["divergence"], "high" if side < 0 else "low"
+        return [
+            ("new extreme", f"price made a new {kind} beyond the earlier one", (dv["extreme"] - dv["prev_extreme"]) * -side > 0, f"{kind} {dv['extreme']:g} vs earlier {dv['prev_extreme']:g}"),
+            ("CVD divergence", f"CVD did not follow: it is {'lower' if side < 0 else 'higher'} than at the earlier {kind}", (dv["cvd"] - dv["prev_cvd"]) * side > 0, f"CVD {dv['cvd']:,.0f} vs {dv['prev_cvd']:,.0f}"),
+            ("delta supports", f"signal candle delta supports {word}", delta_pct * side > 0, f"delta {delta_pct:+.0f}% of volume"),
+            ("reward vs stop", *rr),
         ]
     inside = sig["val"] <= sig["entry"] <= sig["vah"]
     return [  # absorption / exhaustion at a value edge: delta against the trade is expected
-        ("candle closed back inside the value area", inside, f"close {sig['entry']:g}, value {sig['val']:g}-{sig['vah']:g}"),
-        (f"CVD is not falling hard against the {word} over the last 3 candles", cvd_move * side > -0.5 * avg_vol, f"CVD change {cvd_move:+,.0f}, average candle volume {avg_vol:,.0f}"),
-        ("target is at least as far as the stop", reward >= risk, f"reward/risk {reward / risk:.1f}"),
+        ("back inside value", "candle closed back inside the value area", inside, f"close {sig['entry']:g}, value {sig['val']:g}-{sig['vah']:g}"),
+        ("CVD not hard against", f"CVD is not falling hard against the {word} over the last 3 candles", cvd_move * side > -0.5 * avg_vol, f"CVD change {cvd_move:+,.0f}, average candle volume {avg_vol:,.0f}"),
+        ("reward vs stop", *rr),
     ]
 
 
 def build_prompt(underlying: str, sig: dict, bars: list[dict]) -> str:
     word = "BUY" if sig["side"] > 0 else "SELL"
-    lines = [f"{'PASS' if ok else 'FAIL'}: {name} ({detail})" for name, ok, detail in rule_checks(sig, bars)]
+    lines = [f"{i}. {'PASS' if ok else 'FAIL'}: {rule} ({detail})" for i, (_, rule, ok, detail) in enumerate(rule_checks(sig, bars), 1)]
     return (f"Market: {underlying}\nProposed: {word} ({sig['setup']}) at {sig['entry']:g}, stop {sig['stop']:g}, target {sig['target']:g}\n"
             "Rules:\n" + "\n".join(lines))
 
 
 def rule_verdict(sig: dict, bars: list[dict]) -> str:
-    return "confirm" if all(ok for _, ok, _ in rule_checks(sig, bars)) else "reject"
+    return "confirm" if all(ok for _, _, ok, _ in rule_checks(sig, bars)) else "reject"
+
+
+def name_rules(text: str, sig: dict, bars: list[dict]) -> str:
+    """'Rule 3' -> 'Rule 3 (imbalanced row)', so the explanation reads without the prompt next to it."""
+    short = [x[0] for x in rule_checks(sig, bars)]
+    return re.sub(r"\b[Rr]ule (\d)\b(?! \()", lambda m: f"Rule {m[1]} ({short[int(m[1]) - 1]})" if 0 < int(m[1]) <= len(short) else m[0], text)
 
 
 def verdict(sig: dict, d: TradeDecision) -> str:
     return "confirm" if d.action == ("BUY" if sig["side"] > 0 else "SELL") else "reject"
 
 
-async def ask(client: httpx.AsyncClient, underlying: str, sig: dict, bars: list[dict]) -> dict:
+@lru_cache(maxsize=1)
+def agent() -> Agent:
+    """PydanticAI agent on the local Ollama model. NativeOutput = Ollama's JSON-schema mode (more dependable on small models than tool calls)."""
+    model = OpenAIChatModel(MODEL, provider=OpenAIProvider(base_url=f"{OLLAMA_URL}/v1", api_key="ollama"))
+    return Agent(model, output_type=NativeOutput(TradeDecision), instructions=SYSTEM, retries=1,
+                 model_settings={"temperature": 0, "timeout": 180})
+
+
+async def ask(underlying: str, sig: dict, bars: list[dict]) -> dict:
     """Raises on any failure (unreachable, model missing, malformed answer): the caller records no opinion."""
     t0 = time.time()
-    r = await client.post(f"{OLLAMA_URL}/api/chat", json={
-        "model": MODEL, "stream": False, "format": TradeDecision.model_json_schema(), "keep_alive": "30m",
-        "options": {"temperature": 0, "num_ctx": 2048},
-        "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": build_prompt(underlying, sig, bars)}],
-    })
-    r.raise_for_status()
-    d = TradeDecision.model_validate_json(r.json()["message"]["content"])
-    return {"action": d.action, "reasoning": d.reasoning[:200].strip(), "verdict": rule_verdict(sig, bars), "rule": rule_verdict(sig, bars),
-            "model": MODEL, "ms": int((time.time() - t0) * 1000)}
+    d = (await agent().run(build_prompt(underlying, sig, bars))).output
+    return {"action": d.action, "reasoning": name_rules(d.reasoning, sig, bars)[:240].strip(), "verdict": rule_verdict(sig, bars),
+            "rule": rule_verdict(sig, bars), "model": MODEL, "ms": int((time.time() - t0) * 1000)}

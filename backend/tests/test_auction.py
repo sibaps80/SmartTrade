@@ -54,3 +54,44 @@ def test_one_dominant_imbalanced_row_counts_as_a_stack():
 def test_single_imbalanced_row_without_clear_delta_is_not_enough():
     weak = bar(12, 101, 101, 99, 99, {99: [5, 45], 100: [60, 5], 101: [3, 4]})   # delta only -11% of volume
     assert run([weak]) == []
+
+
+# divergence: wide value 101..105 (POC 102.5); price pushes to a new high on falling CVD, then closes back under that candle's low
+WIDE = {100: [10, 10], 101: [30, 30], 102: [50, 50], 103: [30, 30], 104: [20, 20], 105: [10, 10], 106: [10, 10], 107: [8, 8], 108: [5, 5], 109: [3, 3], 110: [2, 2]}
+WIDE_BALANCE = [dict(bar(i, 102, 106, 100, 102, WIDE), cvd=0) for i in range(12)]
+
+
+def divergence_run(h_cvd, b_close=106, b_delta_sells=True):
+    small = {107: [20, 20]}
+    bars = WIDE_BALANCE + [
+        dict(bar(12, 106, 106.5, 105, 106, small), cvd=1000),              # earlier high
+        dict(bar(13, 106, 106, 105, 105.5, small), cvd=800),
+        dict(bar(14, 106, 106, 105, 105.5, small), cvd=700),
+        dict(bar(15, 107, 108, 106.5, 107.2, small), cvd=h_cvd),            # higher high
+        dict(bar(16, 107, 107, 105.5, b_close, {105: [70, 20], 106: [60, 30], 107: [10, 5]} if b_delta_sells else {105: [20, 70], 106: [30, 60], 107: [5, 10]}), cvd=h_cvd - 85),
+    ]
+    return auction.run(bars, 1.0, 300, CFG, now=10**9)
+
+
+def test_delta_divergence_sell_at_a_new_high():
+    [s] = divergence_run(h_cvd=600)
+    assert (s["side"], s["setup"], s["entry"], s["stop"], s["target"]) == (-1, "delta divergence at high", 106, 109, 102.5)
+    assert s["divergence"] == {"extreme": 108, "cvd": 600, "prev_extreme": 106.5, "prev_cvd": 1000}
+
+
+def test_no_divergence_when_cvd_confirms_the_high_or_price_has_not_turned():
+    assert divergence_run(h_cvd=1200) == []                 # CVD made a higher high too: a real push
+    assert divergence_run(h_cvd=600, b_close=106.8) == []   # still above the extreme candle's low
+    assert divergence_run(h_cvd=600, b_delta_sells=False) == []   # buyers still in control
+
+
+def test_divergence_buy_at_a_new_low():
+    # mirror image: lower low on a higher CVD, then a close back above that candle's high
+    mirror = lambda x: dict(x, o=200 - x["o"], h=200 - x["l"], l=200 - x["h"], c=200 - x["c"], cvd=-x["cvd"], delta=-x["delta"],
+                            levels={str(200 - float(p)): v[::-1] for p, v in x["levels"].items()})
+    bars = [mirror(b) for b in (WIDE_BALANCE + [
+        dict(bar(12, 106, 106.5, 105, 106, {107: [20, 20]}), cvd=1000), dict(bar(13, 106, 106, 105, 105.5, {107: [20, 20]}), cvd=800),
+        dict(bar(14, 106, 106, 105, 105.5, {107: [20, 20]}), cvd=700), dict(bar(15, 107, 108, 106.5, 107.2, {107: [20, 20]}), cvd=600),
+        dict(bar(16, 107, 107, 105.5, 106, {105: [70, 20], 106: [60, 30], 107: [10, 5]}), cvd=515)])]
+    [s] = auction.run(bars, 1.0, 300, CFG, now=10**9)
+    assert (s["side"], s["setup"]) == (1, "delta divergence at low") and s["stop"] == 91

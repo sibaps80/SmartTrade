@@ -10,6 +10,9 @@ from .signals import OFConfig
 
 WARMUP_SEC = 3600        # no signals until the day has an hour of profile
 EXHAUSTION_RATIO = 0.25  # extreme row holds under this share of an average row
+DIVERGENCE_WINDOW = 8     # the new extreme is one of the last 8 closed candles
+DIVERGENCE_LOOKBACK = 24  # ...and is compared with the extreme before it, up to 24 candles back
+DIVERGENCE_WAIT = 3       # the signal candle comes within 3 candles of the new extreme
 DOMINANT_ROW = 0.40      # one imbalanced row holding this share of the bar's volume counts as a stack
 
 
@@ -48,6 +51,35 @@ def _dominant_row(b: FootprintBar, prices: list, side: int, cfg: OFConfig) -> bo
     return any(sum(b.levels[p]) >= DOMINANT_ROW * b.volume for p in prices)
 
 
+def _divergence(prior: list[FootprintBar], b: FootprintBar, depth: float | None, val: float, poc: float, vah: float) -> dict | None:
+    """Price makes a new extreme at the edge of value while cumulative delta does not (CVD lower high / higher low):
+    the push has no aggressive buying (selling) behind it. It is a signal when the next candle closes back beyond the
+    extreme candle's far end with delta on the trade's side. Stop beyond the extreme, target the POC."""
+    row, n = b.tick, len(prior)
+    for side in (-1, 1):  # side = the trade: -1 SELL after a higher high on lower CVD; +1 BUY after a lower low on higher CVD
+        if depth is not None and (depth - 1) * side < 0:
+            continue
+        ext = (lambda x: x.high) if side < 0 else (lambda x: -x.low)
+        win = prior[-DIVERGENCE_WINDOW:]
+        h_i = n - len(win) + max(range(len(win)), key=lambda i: (ext(win[i]), i))
+        h, earlier = prior[h_i], prior[max(0, h_i - DIVERGENCE_LOOKBACK):max(0, h_i - 2)]
+        if not earlier or not 1 <= n - h_i <= DIVERGENCE_WAIT:
+            continue
+        e = max(earlier, key=lambda x: (ext(x), x.start))
+        at_edge = h.high >= vah - row if side < 0 else h.low <= val + row
+        diverges = ext(h) >= ext(e) and (h.cvd - e.cvd) * side > 0
+        far, beyond = (h.low, h.high) if side < 0 else (h.high, h.low)
+        turned = (prior[-1].close - far) * side <= 0 and (b.close - far) * side > 0 and b.delta * side > 0  # first close beyond it, sellers (buyers) in control
+        stop = beyond - side * row
+        risk = (stop - b.close) * -side
+        if not (at_edge and diverges and turned) or risk <= 0 or (b.close - poc) * -side < risk:
+            continue
+        return {"t": b.start, "side": side, "setup": "delta divergence at " + ("high" if side < 0 else "low"), "entry": b.close,
+                "stop": round(stop, 2), "target": round(poc, 2), "val": val, "poc": poc, "vah": vah, "delta": b.delta, "depth": depth,
+                "divergence": {"extreme": beyond, "cvd": h.cvd, "prev_extreme": e.high if side < 0 else e.low, "prev_cvd": e.cvd}}
+    return None
+
+
 def evaluate_bar(prior: list[FootprintBar], b: FootprintBar, depth: float | None, cfg: OFConfig) -> dict | None:
     row = b.tick
     val, poc, vah = value_area(prior, row)
@@ -82,13 +114,13 @@ def evaluate_bar(prior: list[FootprintBar], b: FootprintBar, depth: float | None
         if setup:
             return {"t": b.start, "side": side, "setup": setup, "entry": b.close, "stop": round(stop, 2), "target": round(target, 2),
                     "val": val, "poc": poc, "vah": vah, "delta": b.delta, "depth": depth}
-    return None
+    return _divergence(prior, b, depth, val, poc, vah)
 
 
 def run(dicts: list[dict], row: float, tf: int, cfg: OFConfig, now: float) -> list[dict]:
     """dicts: footprint bars of one session (to_dict() plus optional 'depth'). One trade at a time."""
     bars = [FootprintBar(d["t"], row, d["o"], d["h"], d["l"], d["c"], {float(p): v for p, v in d["levels"].items()},
-                         d["delta"], d["volume"]) for d in dicts]
+                         d["delta"], d["volume"], cvd=d.get("cvd", 0.0)) for d in dicts]
     out, open_ = [], None
     for i, b in enumerate(bars):
         if open_:
