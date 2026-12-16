@@ -21,12 +21,32 @@ services:
       DHAN_APP_ID: ${DHAN_APP_ID:-}
       DHAN_APP_SECRET: ${DHAN_APP_SECRET:-}
       DB_PASSWORD: ${DB_PASSWORD:-trader_pw}
+      OLLAMA_URL: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
+      ADVISOR: ${ADVISOR:-on}               # off = no AI second opinion on signals
     volumes:
       - ./data:/data
     depends_on:
       db: {condition: service_healthy}
     expose: ["8000"]
     restart: unless-stopped
+  ollama:   # local model that gives a second opinion on signals (advisory only); internal network, no published port
+    image: ollama/ollama
+    environment:
+      OLLAMA_KEEP_ALIVE: 30m
+      OLLAMA_NUM_PARALLEL: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+    volumes:
+      - ollamadata:/root/.ollama
+    mem_limit: 3g
+    restart: unless-stopped
+  ollama-pull:   # downloads the model once (about 2 GB) and exits
+    image: ollama/ollama
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+    entrypoint: ["sh", "-c", "until ollama list >/dev/null 2>&1; do sleep 2; done; ollama pull ${OLLAMA_MODEL:-llama3.2:3b}"]
+    depends_on: [ollama]
+    restart: "no"
   frontend:
     build: ./frontend
     environment:
@@ -37,3 +57,4 @@ services:
     restart: unless-stopped
 volumes:
   dbdata:
+  ollamadata:

@@ -11,7 +11,7 @@ from fastapi.responses import RedirectResponse
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
-from . import config, db, instruments
+from . import advisor, config, db, instruments
 from .backtest import data as btdata
 from .backtest.engine import run_grid
 from .backtest.strategies import STRATEGIES, COMMON
@@ -35,6 +35,8 @@ async def _startup():
     await db.init()
     app.state.auto = asyncio.create_task(auto_start_loop())
     app.state.scan = asyncio.create_task(scan_loop())
+    if advisor.ENABLED:
+        app.state.advisor = asyncio.create_task(advisor_loop())
 
 SESSIONS: dict[str, dict] = {}   # sid -> {dhan:{client_id,token}|None, kite:{...}|None, demo:bool}
 settings = config.load()
@@ -309,6 +311,23 @@ def snapshot() -> dict:
 ROWS = {"NIFTY": 10, "BANKNIFTY": 10, "SENSEX": 20, "CRUDEOIL": 2}
 SIGNALS: dict[str, dict] = {}   # underlying -> {security_id, symbol, row, signals}
 _announced: set = set()
+ADVICE_Q: asyncio.Queue = asyncio.Queue()
+_queued: set = set()   # (security_id, signal time) already sent to the advisor, or waiting for it
+
+
+async def advisor_loop():
+    """One signal at a time to the local model; a failure is retried after a minute."""
+    async with httpx.AsyncClient(timeout=180) as client:
+        while True:
+            u, sid, sig, bars = await ADVICE_Q.get()
+            try:
+                r = await advisor.ask(client, u, sig, bars)
+                await db.save_check(sid, sig["t"], r)
+                print(f"advisor {u} {sig['setup']} -> {r['verdict']} ({r['action']} {r['confidence']}%) {r['reasoning']} [{r['ms']} ms]", flush=True)
+            except Exception as e:  # noqa: BLE001
+                print("advisor:", type(e).__name__, e, flush=True)
+                _queued.discard((sid, sig["t"]))
+                await asyncio.sleep(60)
 
 
 async def scan_signals():
@@ -321,6 +340,13 @@ async def scan_signals():
         ticks = await db.load_ticks(d["security_id"], start, start + 86400)
         h = await asyncio.to_thread(build_history, ticks, tf, row, cfg.imb_ratio, cfg.min_level_vol)
         sigs = await asyncio.to_thread(auction.run, h["bars"], row, tf, cfg, time.time())
+        checks = await db.load_checks(d["security_id"], start, start + 86400)
+        for x in sigs:
+            if x["t"] in checks:
+                x["ai"] = checks[x["t"]]
+            elif advisor.ENABLED and (d["security_id"], x["t"]) not in _queued:  # new signal: ask the local model once
+                _queued.add((d["security_id"], x["t"]))
+                ADVICE_Q.put_nowait((u, d["security_id"], x, [b for b in h["bars"] if b["t"] <= x["t"]][-5:]))
         SIGNALS[u] = {"security_id": d["security_id"], "symbol": d["symbol"], "row": row, "signals": sigs}
         for x in sigs:
             if (u, x["t"]) not in _announced:
@@ -460,7 +486,12 @@ async def history_bars(security_id: str, day: str, tf: int = 300, row: float = 1
     def build():
         h = build_history(ticks, tf, row, cfg.imb_ratio, cfg.min_level_vol)
         return {**h, "signals": auction.run(h["bars"], row, tf, cfg, time.time())}
-    return await asyncio.to_thread(build)
+    out = await asyncio.to_thread(build)
+    checks = await db.load_checks(security_id, start, start + 86400)
+    for x in out["signals"]:
+        if x["t"] in checks:
+            x["ai"] = checks[x["t"]]
+    return out
 
 
 # ---------------- backtest ----------------
