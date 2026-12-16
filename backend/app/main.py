@@ -323,7 +323,7 @@ async def advisor_loop():
             try:
                 r = await advisor.ask(client, u, sig, bars)
                 await db.save_check(sid, sig["t"], r)
-                print(f"advisor {u} {sig['setup']} -> {r['verdict']} ({r['action']} {r['confidence']}%) {r['reasoning']} [{r['ms']} ms]", flush=True)
+                print(f"advisor {u} {sig['setup']} -> {r['verdict']} ({r['action']}; rules alone: {r['rule']}) {r['reasoning']} [{r['ms']} ms]", flush=True)
             except Exception as e:  # noqa: BLE001
                 print("advisor:", type(e).__name__, e, flush=True)
                 _queued.discard((sid, sig["t"]))
