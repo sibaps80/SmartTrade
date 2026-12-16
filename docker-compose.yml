@@ -54,7 +54,7 @@ services:
     environment:
       BACKEND_URL: http://backend:8000
     ports:
-      - "127.0.0.1:3000:3000"   # reachable only from the machine itself; from your laptop use an SSH tunnel (see README)
+      - "3000:3000"
     depends_on: [backend]
     restart: unless-stopped
 volumes:
