@@ -146,8 +146,18 @@ async def dhan_callback(tokenId: str, dhan_state: str | None = Cookie(default=No
     return resp
 
 
+DEMO = os.environ.get("DEMO_LOGIN", "off").lower() == "on"   # demo login needs no password: only for local development
+
+
+@app.get("/api/auth/options")
+async def auth_options():
+    return {"demo": DEMO}
+
+
 @app.post("/api/auth/demo")
 async def login_demo(resp: Response):
+    if not DEMO:
+        raise HTTPException(403, "Demo mode is turned off on this server")
     new_session(resp, {"dhan": None, "kite": None, "demo": True})
     return {"ok": True}
 

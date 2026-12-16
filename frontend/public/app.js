@@ -44,7 +44,7 @@ function loginView() {
       <button class="link" id="back">Use Dhan login instead</button>
     </div>
     <div class="err" id="err">${esc(qerr)}</div>
-    <button class="link" id="demo">Try demo mode (simulated feed, paper only)</button>
+    <button class="link" id="demo" style="display:none">Try demo mode (simulated feed, paper only)</button>
   </div>`;
   const fail = e => $('#err').textContent = e.message;
   $('#go').onclick = async () => {
@@ -52,6 +52,7 @@ function loginView() {
   };
   $('#go2').onclick = async () => { try { await api('/auth/dhan', 'POST', { client_id: $('#cid2').value.trim(), access_token: $('#tok').value.trim() }); location.hash = '#/dashboard'; } catch (e) { fail(e); } };
   $('#demo').onclick = async () => { try { await api('/auth/demo', 'POST'); location.hash = '#/dashboard'; } catch (e) { fail(e); } };
+  api('/auth/options').then(o => { if (o.demo) $('#demo').style.display = ''; }).catch(() => {});
   $('#tokmode').onclick = () => { $('#oauth').style.display = 'none'; $('#tokbox').style.display = ''; };
   $('#back').onclick = () => { $('#oauth').style.display = ''; $('#tokbox').style.display = 'none'; };
 }

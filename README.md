@@ -3,6 +3,13 @@
     docker compose up -d --build   # http://localhost:3000
     PAPER_TRADE=true by default
 
+The UI is published on `127.0.0.1:3000` only. On a server, open it from your laptop through an SSH tunnel:
+
+    ssh -i <key> -L 3000:localhost:3000 root@<server>     # then browse http://localhost:3000
+
+The Dhan app's redirect URL must be `http://localhost:3000/api/auth/dhan/callback` for the Dhan login to come back through the tunnel.
+Demo login is off by default (it needs no password); set `DEMO_LOGIN=on` in `.env` for local development only.
+
 ## Architecture
 - `frontend/` Node/Express: serves the SPA, proxies `/api` and `/ws` to the backend.
 - `backend/` Python/FastAPI:

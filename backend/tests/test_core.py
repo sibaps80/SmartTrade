@@ -198,3 +198,15 @@ def test_crude_full_packet_depth_pnl_and_hours():
     e.pos = {"side": 1, "qty": 1, "entry": 5500.0}
     assert e.pnl(5510.0)["unrealized"] == 1000.0
     assert e._in_window(1_700_000_000 - 1_700_000_000 % 86400 + 13 * 3600 + 30 * 60)  # 19:00 IST
+
+
+def test_demo_login_is_off_unless_enabled(monkeypatch):
+    import asyncio
+    from fastapi import HTTPException, Response
+    from app import main
+    monkeypatch.setattr(main, "DEMO", False)
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(main.login_demo(Response()))
+    assert e.value.status_code == 403 and asyncio.run(main.auth_options()) == {"demo": False}
+    monkeypatch.setattr(main, "DEMO", True)
+    assert asyncio.run(main.login_demo(Response())) == {"ok": True}

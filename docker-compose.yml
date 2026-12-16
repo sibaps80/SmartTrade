@@ -24,6 +24,7 @@ services:
       OLLAMA_URL: http://ollama:11434
       OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
       ADVISOR: ${ADVISOR:-on}               # off = no AI second opinion on signals
+      DEMO_LOGIN: ${DEMO_LOGIN:-off}        # on = passwordless demo login (local development only)
     volumes:
       - ./data:/data
     depends_on:
@@ -53,7 +54,7 @@ services:
     environment:
       BACKEND_URL: http://backend:8000
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"   # reachable only from the machine itself; from your laptop use an SSH tunnel (see README)
     depends_on: [backend]
     restart: unless-stopped
 volumes:
