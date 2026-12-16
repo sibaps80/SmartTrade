@@ -10,6 +10,7 @@ from .signals import OFConfig
 
 WARMUP_SEC = 3600        # no signals until the day has an hour of profile
 EXHAUSTION_RATIO = 0.25  # extreme row holds under this share of an average row
+DOMINANT_ROW = 0.40      # one imbalanced row holding this share of the bar's volume counts as a stack
 
 
 def value_area(bars: list[FootprintBar], row: float) -> tuple[float, float, float]:
@@ -39,6 +40,14 @@ def _exhausted(b: FootprintBar, price: float) -> bool:
     return sum(b.levels.get(b.key(price), (0, 0))) <= EXHAUSTION_RATIO * b.volume / len(b.levels)
 
 
+def _dominant_row(b: FootprintBar, prices: list, side: int, cfg: OFConfig) -> bool:
+    """With wide rows a 5-minute candle has only 2-4 rows, so two imbalanced rows in a row can hardly happen.
+    One imbalanced row that carries most of the candle's volume, with the delta clearly on the trade's side, is the same evidence."""
+    if b.delta * side / b.volume < cfg.abs_delta_ratio:
+        return False
+    return any(sum(b.levels[p]) >= DOMINANT_ROW * b.volume for p in prices)
+
+
 def evaluate_bar(prior: list[FootprintBar], b: FootprintBar, depth: float | None, cfg: OFConfig) -> dict | None:
     row = b.tick
     val, poc, vah = value_area(prior, row)
@@ -57,7 +66,7 @@ def evaluate_bar(prior: list[FootprintBar], b: FootprintBar, depth: float | None
         edge_out, edge_in = (vah, val) if side > 0 else (val, vah)
         stop = near - side * row if side > 0 else near + row * 2  # one row beyond the signal bar
         risk = (b.close - stop) * side
-        imbalance = b.stacked(buys if side > 0 else sells, cfg.stack)
+        imbalance = b.stacked(buys if side > 0 else sells, cfg.stack) or _dominant_row(b, buys if side > 0 else sells, side, cfg)
         closes_strong = pos >= 1 - cfg.abs_close_pct if side > 0 else pos <= cfg.abs_close_pct
 
         setup = target = None

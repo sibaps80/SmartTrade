@@ -42,3 +42,15 @@ def test_absorption_at_value_low_then_stop():
 def test_no_signal_inside_value_or_before_warmup():
     assert run([bar(12, 102, 103, 101, 102, {101: [50, 1], 102: [1, 50], 103: [1, 50]})]) == []
     assert auction.run(BALANCE[:5], 1.0, 300, CFG, now=10**9) == []
+
+
+def test_one_dominant_imbalanced_row_counts_as_a_stack():
+    # wide rows: only the 100 row is imbalanced (sellers 60 vs 4 above), but it holds most of the volume and delta is -74%
+    drop = bar(12, 101, 101, 99, 99, {99: [10, 2], 100: [60, 5], 101: [3, 4]})
+    [s] = run([drop])
+    assert (s["side"], s["setup"], s["entry"], s["stop"]) == (-1, "breakout from value", 99, 103)
+
+
+def test_single_imbalanced_row_without_clear_delta_is_not_enough():
+    weak = bar(12, 101, 101, 99, 99, {99: [5, 45], 100: [60, 5], 101: [3, 4]})   # delta only -11% of volume
+    assert run([weak]) == []
