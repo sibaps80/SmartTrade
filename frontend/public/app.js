@@ -358,7 +358,7 @@ async function loadHistory(quiet) {  // quiet = live refresh: keep what is on sc
   if (!sel) { $('#hsum').textContent = 'Nothing recorded yet for this underlying.'; return drawHistory(); }
   try {
     hist.row = +$('#hrow').value;
-    const r = await api(`/history/bars?security_id=${sel.security_id}&day=${sel.day}&tf=${$('#htf').value}&row=${hist.row}`);
+    const r = await api(`/history/bars?security_id=${sel.security_id}&day=${sel.day}&tf=${$('#htf').value}&row=${hist.row}&u=${$('#hu').value}`);
     hist.bars = r.bars; hist.signals = r.signals || [];
     const total = hist.signals.reduce((a, x) => a + x.r, 0);
     $('#hsig').innerHTML = hist.signals.length ? `${hist.signals.length} signals · total ${fmt(total)}R before costs` + signalRows(hist.signals) : 'No signal on this day.';

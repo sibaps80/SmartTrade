@@ -348,7 +348,7 @@ async def scan_signals():
         row = settings.row_size if u == settings.underlying else ROWS[u]
         ticks = await db.load_ticks(d["security_id"], start, start + 86400)
         h = await asyncio.to_thread(build_history, ticks, tf, row, cfg.imb_ratio, cfg.min_level_vol)
-        sigs = await asyncio.to_thread(auction.run, h["bars"], row, tf, cfg, time.time())
+        sigs = await asyncio.to_thread(auction.run, h["bars"], row, tf, cfg, time.time(), auction.SESSIONS.get(u))
         checks = await db.load_checks(d["security_id"], start, start + 86400)
         for x in sigs:
             if x["t"] in checks:
@@ -483,7 +483,7 @@ async def history_days(s: dict = Depends(session)):
 
 
 @app.get("/api/history/bars")
-async def history_bars(security_id: str, day: str, tf: int = 300, row: float = 10.0, s: dict = Depends(session)):
+async def history_bars(security_id: str, day: str, tf: int = 300, row: float = 10.0, u: str = "", s: dict = Depends(session)):
     if tf not in (60, 180, 300, 900) or row <= 0:
         raise HTTPException(400, "tf must be 60, 180, 300 or 900 and row must be positive")
     try:
@@ -494,7 +494,7 @@ async def history_bars(security_id: str, day: str, tf: int = 300, row: float = 1
     cfg = OFConfig(**settings.of)
     def build():
         h = build_history(ticks, tf, row, cfg.imb_ratio, cfg.min_level_vol)
-        return {**h, "signals": auction.run(h["bars"], row, tf, cfg, time.time())}
+        return {**h, "signals": auction.run(h["bars"], row, tf, cfg, time.time(), auction.SESSIONS.get(u))}
     out = await asyncio.to_thread(build)
     checks = await db.load_checks(security_id, start, start + 86400)
     for x in out["signals"]:

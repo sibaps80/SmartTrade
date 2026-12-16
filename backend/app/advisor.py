@@ -69,6 +69,15 @@ def rule_checks(sig: dict, bars: list[dict]) -> list[tuple[str, str, bool, str]]
             ("delta supports", f"signal candle delta supports {word}", delta_pct * side > 0, f"delta {delta_pct:+.0f}% of volume"),
             ("reward vs stop", *rr),
         ]
+    if sig["setup"].startswith("trapped"):
+        tr, who = sig["trap"], "buyers" if side < 0 else "sellers"
+        return [
+            ("aggressive breakout", f"the trap candle closed beyond the range on aggressive {who}", tr["delta_pct"] >= 15 and tr["share_pct"] >= 25,
+             f"trap candle delta {tr['delta_pct']}%, {tr['share_pct']}% of its volume traded beyond {tr['level']:g}"),
+            ("back inside range", "price has closed back inside the range", (sig["entry"] - tr["level"]) * -side < 0, f"close {sig['entry']:g} vs range edge {tr['level']:g}"),
+            ("delta supports", f"signal candle delta supports {word}", delta_pct * side > 0, f"delta {delta_pct:+.0f}% of volume"),
+            ("reward vs stop", *rr),
+        ]
     inside = sig["val"] <= sig["entry"] <= sig["vah"]
     return [  # absorption / exhaustion at a value edge: delta against the trade is expected
         ("back inside value", "candle closed back inside the value area", inside, f"close {sig['entry']:g}, value {sig['val']:g}-{sig['vah']:g}"),

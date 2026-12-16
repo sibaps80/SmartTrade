@@ -198,6 +198,12 @@ def test_crude_full_packet_depth_pnl_and_hours():
     e.pos = {"side": 1, "qty": 1, "entry": 5500.0}
     assert e.pnl(5510.0)["unrealized"] == 1000.0
     assert e._in_window(1_700_000_000 - 1_700_000_000 % 86400 + 13 * 3600 + 30 * 60)  # 19:00 IST
+    day = 1_700_000_000 - 1_700_000_000 % 86400   # UTC midnight; IST = UTC + 5:30
+    ist = lambda h, m: day + (h * 60 + m) * 60 - 19800
+    assert e._in_window(ist(9, 0)) and not e._in_window(ist(8, 59)) and e._in_window(ist(22, 59)) and not e._in_window(ist(23, 0))
+    assert e.squareoff_at == "23:15"
+    idx = Engine(Settings(), PaperBroker(), bc)    # indexes: 09:30 to 15:00, square off 15:15
+    assert not idx._in_window(ist(9, 0)) and idx._in_window(ist(14, 59)) and not idx._in_window(ist(15, 0)) and idx.squareoff_at == "15:15"
 
 
 def test_demo_login_is_off_unless_enabled(monkeypatch):

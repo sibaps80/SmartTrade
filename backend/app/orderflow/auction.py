@@ -3,16 +3,24 @@
 
 Every signal uses only bars closed up to that moment. Outcomes are replayed on the bars that follow.
 """
+import time
 from statistics import median
 
 from .footprint import FootprintBar
 from .signals import OFConfig
+
+# (no new trade from, close everything at), IST. Same hours the paper engine uses.
+SESSIONS = {"NIFTY": ("15:00", "15:15"), "BANKNIFTY": ("15:00", "15:15"), "SENSEX": ("15:00", "15:15"), "CRUDEOIL": ("23:00", "23:15")}
 
 WARMUP_SEC = 3600        # no signals until the day has an hour of profile
 EXHAUSTION_RATIO = 0.25  # extreme row holds under this share of an average row
 DIVERGENCE_WINDOW = 8     # the new extreme is one of the last 8 closed candles
 DIVERGENCE_LOOKBACK = 24  # ...and is compared with the extreme before it, up to 24 candles back
 DIVERGENCE_WAIT = 3       # the signal candle comes within 3 candles of the new extreme
+TRAP_RANGE = 12          # the level a trap breaks is the extreme of the 12 candles before the trap candle
+TRAP_WAIT = 3           # the trap candle is one of the last 3 closed candles
+TRAP_DELTA = 0.15       # |delta| of the trap candle, share of its volume, on the breakout side
+TRAP_SHARE = 0.25       # aggressor volume traded beyond the level, share of the trap candle's volume
 DOMINANT_ROW = 0.40      # one imbalanced row holding this share of the bar's volume counts as a stack
 
 
@@ -80,6 +88,37 @@ def _divergence(prior: list[FootprintBar], b: FootprintBar, depth: float | None,
     return None
 
 
+def _trapped(prior: list[FootprintBar], b: FootprintBar, depth: float | None, val: float, poc: float, vah: float) -> dict | None:
+    """Trapped traders: price breaks out of its recent range and closes beyond it on aggressive volume traded beyond the level,
+    then a later candle closes back inside the range. Those aggressors are now offside and their exits push price the other way.
+    Trade against them: stop beyond the trap extreme, target the POC."""
+    row, n = b.tick, len(prior)
+    for side in (-1, 1):  # side = the trade: -1 SELL (buyers trapped above the range), +1 BUY (sellers trapped below it)
+        if depth is not None and (depth - 1) * side < 0:
+            continue
+        for i in range(max(TRAP_RANGE, n - TRAP_WAIT), n):
+            t, rng = prior[i], prior[i - TRAP_RANGE:i]
+            level = max(x.high for x in rng) if side < 0 else min(x.low for x in rng)
+            beyond = lambda px: (px - level) * -side > 0    # on the breakout side of the level
+            if not t.volume or not all(beyond(x.close) for x in prior[i:]) or (b.close - level) * -side >= 0 or b.delta * side <= 0:
+                continue
+            first = t.key(level)
+            aggressor = sum(lv[1] if side < 0 else lv[0] for p, lv in t.levels.items() if (p >= first if side < 0 else p <= first))
+            delta_pct = t.delta * -side / t.volume
+            if delta_pct < TRAP_DELTA or aggressor / t.volume < TRAP_SHARE:
+                continue
+            extreme = max(x.high for x in prior[i:] + [b]) if side < 0 else min(x.low for x in prior[i:] + [b])
+            stop = extreme - side * row
+            risk = (stop - b.close) * -side
+            if risk <= 0 or (b.close - poc) * -side < risk:
+                continue
+            return {"t": b.start, "side": side, "setup": "trapped " + ("buyers above the range" if side < 0 else "sellers below the range"),
+                    "entry": b.close, "stop": round(stop, 2), "target": round(poc, 2), "val": val, "poc": poc, "vah": vah,
+                    "delta": b.delta, "depth": depth,
+                    "trap": {"level": level, "extreme": extreme, "delta_pct": round(delta_pct * 100), "share_pct": round(aggressor / t.volume * 100)}}
+    return None
+
+
 def evaluate_bar(prior: list[FootprintBar], b: FootprintBar, depth: float | None, cfg: OFConfig) -> dict | None:
     row = b.tick
     val, poc, vah = value_area(prior, row)
@@ -114,11 +153,18 @@ def evaluate_bar(prior: list[FootprintBar], b: FootprintBar, depth: float | None
         if setup:
             return {"t": b.start, "side": side, "setup": setup, "entry": b.close, "stop": round(stop, 2), "target": round(target, 2),
                     "val": val, "poc": poc, "vah": vah, "delta": b.delta, "depth": depth}
-    return _divergence(prior, b, depth, val, poc, vah)
+    return _divergence(prior, b, depth, val, poc, vah) or _trapped(prior, b, depth, val, poc, vah)
 
 
-def run(dicts: list[dict], row: float, tf: int, cfg: OFConfig, now: float) -> list[dict]:
-    """dicts: footprint bars of one session (to_dict() plus optional 'depth'). One trade at a time."""
+def _hhmm(ts: float) -> str:
+    t = time.gmtime(ts + 19800)
+    return f"{t.tm_hour:02d}:{t.tm_min:02d}"
+
+
+def run(dicts: list[dict], row: float, tf: int, cfg: OFConfig, now: float, session: tuple[str, str] | None = None) -> list[dict]:
+    """dicts: footprint bars of one session (to_dict() plus optional 'depth'). One trade at a time.
+    session = (no new trade from, close all at) as IST "HH:MM"; an open trade is closed at the close of the candle that ends at that time."""
+    no_new, close_at = session or ("99:99", "99:99")
     bars = [FootprintBar(d["t"], row, d["o"], d["h"], d["l"], d["c"], {float(p): v for p, v in d["levels"].items()},
                          d["delta"], d["volume"], cvd=d.get("cvd", 0.0)) for d in dicts]
     out, open_ = [], None
@@ -133,10 +179,14 @@ def run(dicts: list[dict], row: float, tf: int, cfg: OFConfig, now: float) -> li
             elif hit_target:
                 open_.update(result="target", r=round(abs(open_["target"] - open_["entry"]) / risk, 2))
                 open_ = None
+            elif _hhmm(b.start + tf) >= close_at:
+                open_.update(result="time exit", r=round((b.close - open_["entry"]) * s / risk, 2))
+                open_ = None
             else:
                 open_["r"] = round((b.close - open_["entry"]) * s / risk, 2)
-            continue
-        if b.start + tf > now or b.start - bars[0].start < WARMUP_SEC:
+                continue
+            # the trade ended on this candle: a new signal may still come from it (a reversal arrives exactly as the old trade stops)
+        if b.start + tf > now or b.start - bars[0].start < WARMUP_SEC or _hhmm(b.start + tf) >= no_new:
             continue
         sig = evaluate_bar(bars[:i], b, dicts[i].get("depth"), cfg)
         if sig:

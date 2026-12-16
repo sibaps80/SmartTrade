@@ -36,6 +36,7 @@ class Engine:
         self.qty = settings.lots * settings.lot_size
         self.mult = settings.multiplier or 1
         mcx = settings.inst.get("dhan_segment") == "MCX_COMM"  # commodities trade into the night
+        self.entry_from = "09:00" if mcx else settings.entry_from
         self.entry_until = "23:00" if mcx else settings.entry_until
         self.squareoff_at = "23:15" if mcx else settings.squareoff_at
 
@@ -103,7 +104,7 @@ class Engine:
         if self.simulated:
             return True
         h = ist_hhmm(ts)
-        return self.s.entry_from <= h < self.entry_until
+        return self.entry_from <= h < self.entry_until
 
     async def _try_enter(self, sig, ctx, ts):
         s = self.s

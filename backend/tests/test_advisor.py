@@ -102,3 +102,13 @@ def test_divergence_signal_has_its_own_rules():
     assert "1. PASS: price made a new high" in p and "2. PASS: CVD did not follow: it is lower" in p and "CVD 600 vs 1,000" in p
     assert advisor.rule_verdict(sig, bars) == "confirm"
     assert advisor.rule_verdict(dict(sig, divergence=dict(sig["divergence"], cvd=1200)), bars) == "reject"
+
+
+def test_trapped_traders_signal_has_its_own_rules():
+    sig = {"t": 1, "side": -1, "setup": "trapped buyers above the range", "entry": 105.8, "stop": 109, "target": 101.5, "val": 100, "poc": 101.5,
+           "vah": 103, "depth": None, "trap": {"level": 106, "extreme": 108, "delta_pct": 79, "share_pct": 75}}
+    bars = [{"t": 0, "o": 107, "h": 107, "l": 105, "c": 105.8, "volume": 460, "delta": -320, "cvd": 0, "buy_imb": [], "sell_imb": []}]
+    p = advisor.build_prompt("NIFTY", sig, bars)
+    assert "1. PASS: the trap candle closed beyond the range on aggressive buyers" in p and "79%, 75% of its volume traded beyond 106" in p
+    assert advisor.rule_verdict(sig, bars) == "confirm"
+    assert advisor.rule_verdict(dict(sig, entry=106.5), bars) == "reject"        # not back inside the range

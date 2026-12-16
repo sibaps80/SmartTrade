@@ -95,3 +95,57 @@ def test_divergence_buy_at_a_new_low():
         dict(bar(16, 107, 107, 105.5, 106, {105: [70, 20], 106: [60, 30], 107: [10, 5]}), cvd=515)])]
     [s] = auction.run(bars, 1.0, 300, CFG, now=10**9)
     assert (s["side"], s["setup"]) == (1, "delta divergence at low") and s["stop"] == 91
+
+
+def test_session_hours_stop_new_trades_and_close_open_ones():
+    # bars start at 05:30 IST (t=0) and run every 5 minutes: bar 12 is 06:30-06:35
+    breakout = bar(12, 103, 107, 103, 107, {103: [1, 5], 104: [2, 30], 105: [3, 60], 106: [2, 70], 107: [1, 40]})
+    drift = [bar(13, 107, 108, 106, 107.5, {107: [1, 1]}), bar(14, 107.5, 108.5, 107, 108, {108: [1, 1]}), bar(15, 108, 109, 107, 108.5, {108: [1, 1]})]
+    bars = BALANCE + [breakout] + drift
+    [s] = auction.run(bars, 1.0, 300, CFG, now=10**9, session=("06:40", "06:45"))       # closed at the candle that ends 06:45
+    assert (s["result"], s["r"]) == ("time exit", 0.2)
+    assert auction.run(bars, 1.0, 300, CFG, now=10**9, session=("06:35", "06:45")) == []  # the entry candle ends 06:35: too late
+    [s] = auction.run(bars, 1.0, 300, CFG, now=10**9)                                        # no session: still open at the end
+    assert s["result"] == "open"
+
+
+# trapped traders: a range with POC low in it (value 100..103, POC 101.5), range high 106
+LOW = {100: [50, 50], 101: [60, 60], 102: [30, 30], 103: [20, 20], 104: [10, 10], 105: [10, 10], 106: [5, 5]}
+LOW_BALANCE = [bar(i, 102, 106, 100, 102, LOW) for i in range(12)]
+TRAP = bar(12, 105, 108, 105, 107, {105: [5, 20], 106: [5, 40], 107: [3, 45], 108: [2, 20]})   # buyers lift it above 106, close 107
+BACK = bar(13, 107, 107, 105, 105.8, {107: [40, 20], 106: [150, 20], 105: [200, 30]})          # first close back under 106, sellers in control
+
+
+def trap_run(extra, balance=LOW_BALANCE):
+    return auction.run(balance + extra, 1.0, 300, CFG, now=10**9)
+
+
+def test_trapped_buyers_above_the_range():
+    [s] = trap_run([TRAP, BACK])
+    assert (s["side"], s["setup"], s["entry"], s["stop"], s["target"]) == (-1, "trapped buyers above the range", 105.8, 109.0, 101.5)
+    assert s["trap"] == {"level": 106, "extreme": 108, "delta_pct": 79, "share_pct": 75}
+
+
+def test_not_trapped_without_aggressive_volume_beyond_the_level_or_without_the_return():
+    thin = bar(12, 105, 108, 105, 107, {105: [40, 40], 106: [40, 40], 107: [3, 6], 108: [2, 3]})   # little buying above 106
+    assert trap_run([thin, BACK]) == []
+    held = bar(13, 107, 108, 106.5, 107.5, {107: [10, 30], 108: [5, 40]})                           # never came back
+    assert trap_run([TRAP, held]) == []
+    never_closed_out = bar(12, 105, 108, 105, 105.5, {105: [5, 20], 106: [5, 40], 107: [3, 45], 108: [2, 20]})   # spike, but closed inside
+    assert trap_run([never_closed_out, BACK]) == []
+    buyers_back = bar(13, 107, 107, 105, 105.8, {107: [20, 40], 106: [20, 150], 105: [30, 200]})   # the return is on buying, not selling
+    assert trap_run([TRAP, buyers_back]) == []
+
+
+def test_trapped_sellers_below_the_range_is_the_mirror_image():
+    mirror = lambda x: dict(x, o=200 - x["o"], h=200 - x["l"], l=200 - x["h"], c=200 - x["c"], delta=-x["delta"],
+                            levels={str(200 - float(p)): v[::-1] for p, v in x["levels"].items()})
+    [s] = auction.run([mirror(b) for b in LOW_BALANCE + [TRAP, BACK]], 1.0, 300, CFG, now=10**9)
+    assert (s["side"], s["setup"], s["entry"], s["stop"]) == (1, "trapped sellers below the range", 94.2, 91.0)
+
+
+def test_a_reversal_can_come_on_the_candle_that_stops_the_old_trade():
+    # bar 12 is a breakout BUY (stop 105.5); bar 13 trades through that stop AND is the first close back under the level: stop out, then SELL
+    breakout = bar(12, 106.5, 108, 106.5, 108, {106: [20, 150], 107: [10, 200], 108: [5, 100]})
+    out = trap_run([breakout, BACK])
+    assert [(s["side"], s["result"]) for s in out] == [(1, "stop"), (-1, "open")]
