@@ -75,9 +75,12 @@ def test_the_model_gets_the_instructions_and_the_measured_rules():
     assert "Rules:" in request.parts[0].content and "1. FAIL: signal candle delta" in request.parts[0].content
 
 
-def test_the_explanation_names_the_rules():
-    r = ask('{"action":"HOLD","reasoning":"Rule 3 FAIL: no imbalance"}', BARS)
-    assert r["reasoning"] == "Rule 3 (imbalanced row) FAIL: no imbalance"
+def test_the_reason_is_written_from_the_rules_not_by_the_model():
+    r = ask('{"action":"SELL","reasoning":"Rule 1 failed: nonsense"}', BARS)      # model's own words are kept only as a note
+    assert r["note"] == "Rule 1 failed: nonsense"
+    assert r["reasoning"] == "Failed: Rule 1 (delta at least 25%): delta -20% of volume"
+    ok = ask('{"action":"HOLD","reasoning":"x"}', strong_bars())
+    assert ok["reasoning"].startswith("All 4 rules pass: delta -40% of volume; CVD change") and "failed" not in ok["reasoning"].lower()
 
 
 @pytest.mark.parametrize("content", ["not json", '{"action":"MAYBE","reasoning":"x"}', '{"action":"BUY"}'])
@@ -86,12 +89,9 @@ def test_bad_answers_raise_so_no_opinion_is_recorded(content):
         ask(content, BARS)
 
 
-def test_rules_are_numbered_and_the_explanation_names_them():
+def test_rules_are_numbered_in_the_prompt():
     p = advisor.build_prompt("NIFTY", SIG, BARS)
     assert "1. FAIL: signal candle delta" in p and "\n4. PASS: previous candle" in p
-    assert advisor.name_rules("Rule 3 FAIL, no imbalance; Rule 1 PASS", SIG, BARS) == \
-        "Rule 3 (imbalanced row) FAIL, no imbalance; Rule 1 (delta at least 25%) PASS"
-    assert advisor.name_rules("Rule 9 is odd, Rule 2 (x) stays", SIG, BARS) == "Rule 9 is odd, Rule 2 (x) stays"
 
 
 def test_divergence_signal_has_its_own_rules():

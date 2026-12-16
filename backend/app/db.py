@@ -30,6 +30,7 @@ DDL = [
         security_id VARCHAR(20) NOT NULL, t DOUBLE NOT NULL, action VARCHAR(4) NOT NULL, confidence INT, reasoning VARCHAR(255),
         verdict VARCHAR(8) NOT NULL, model VARCHAR(64), ms INT, PRIMARY KEY (security_id, t))""",
     "ALTER TABLE signal_checks ADD COLUMN IF NOT EXISTS rule VARCHAR(8)",
+    "ALTER TABLE signal_checks ADD COLUMN IF NOT EXISTS note VARCHAR(255)",
 ]
 
 
@@ -142,8 +143,8 @@ async def save_check(security_id: str, t: float, r: dict):
     if not _pool:
         raise RuntimeError("database not connected")
     async with _pool.acquire() as c, c.cursor() as cur:
-        await cur.execute("REPLACE INTO signal_checks (security_id,t,action,reasoning,verdict,model,ms,rule) VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
-                          (security_id, t, r["action"], r["reasoning"], r["verdict"], r["model"], r["ms"], r["rule"]))
+        await cur.execute("REPLACE INTO signal_checks (security_id,t,action,reasoning,verdict,model,ms,rule,note) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                          (security_id, t, r["action"], r["reasoning"], r["verdict"], r["model"], r["ms"], r["rule"], r["note"]))
 
 
 async def load_checks(security_id: str, start: float, end: float) -> dict:
@@ -151,6 +152,6 @@ async def load_checks(security_id: str, start: float, end: float) -> dict:
     if not _pool:
         return {}
     async with _pool.acquire() as c, c.cursor() as cur:
-        await cur.execute("SELECT t,action,reasoning,verdict,model,ms,rule FROM signal_checks WHERE security_id=%s AND t>=%s AND t<%s",
+        await cur.execute("SELECT t,action,reasoning,verdict,model,ms,rule,note FROM signal_checks WHERE security_id=%s AND t>=%s AND t<%s",
                           (security_id, start, end))
-        return {t: {"action": a, "reasoning": rs, "verdict": v, "model": m, "ms": ms, "rule": rl} for t, a, rs, v, m, ms, rl in await cur.fetchall()}
+        return {t: {"action": a, "reasoning": rs, "verdict": v, "model": m, "ms": ms, "rule": rl, "note": nt} for t, a, rs, v, m, ms, rl, nt in await cur.fetchall()}

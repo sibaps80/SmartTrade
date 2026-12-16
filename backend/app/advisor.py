@@ -1,12 +1,11 @@
 """Second opinion on auction signals from a small local model (Ollama).
 
 Advisory only: it never places or blocks orders and never invents a trade. The strategy produces a signal;
-the rules are measured in code and decide the verdict ("confirm" / "reject"). The model answers BUY / SELL / HOLD for the same
-facts as a second opinion and explains it in a sentence; when its answer disagrees with the rules, the page shows a warning mark.
-(A 3B model confirmed signals whose rules had FAILED, so it is not allowed to decide.)
+the rules are measured in code and decide the verdict ("confirm" / "reject") and the written reason. The model answers BUY / SELL / HOLD
+for the same facts as a second opinion; when its answer disagrees with the rules, the page shows a warning mark. Its own sentence is kept as
+a note only. (A 3B model confirmed signals whose rules had FAILED and wrote reasons that contradicted them, so it does not decide or explain.)
 """
 import os
-import re
 import time
 from functools import lru_cache
 from typing import Literal
@@ -89,14 +88,12 @@ def rule_verdict(sig: dict, bars: list[dict]) -> str:
     return "confirm" if all(ok for _, _, ok, _ in rule_checks(sig, bars)) else "reject"
 
 
-def name_rules(text: str, sig: dict, bars: list[dict]) -> str:
-    """'Rule 3' -> 'Rule 3 (imbalanced row)', so the explanation reads without the prompt next to it."""
-    short = [x[0] for x in rule_checks(sig, bars)]
-    return re.sub(r"\b[Rr]ule (\d)\b(?! \()", lambda m: f"Rule {m[1]} ({short[int(m[1]) - 1]})" if 0 < int(m[1]) <= len(short) else m[0], text)
-
-
-def verdict(sig: dict, d: TradeDecision) -> str:
-    return "confirm" if d.action == ("BUY" if sig["side"] > 0 else "SELL") else "reject"
+def explain(sig: dict, bars: list[dict]) -> str:
+    """The reason for the verdict, written from the measured rules (the model's own sentence contradicted the rules too often)."""
+    checks = rule_checks(sig, bars)
+    failed = [f"Rule {i} ({short}): {detail}" for i, (short, _, ok, detail) in enumerate(checks, 1) if not ok]
+    text = "Failed: " + "; ".join(failed) if failed else f"All {len(checks)} rules pass: " + "; ".join(c[3] for c in checks)
+    return text[:250]
 
 
 @lru_cache(maxsize=1)
@@ -111,5 +108,6 @@ async def ask(underlying: str, sig: dict, bars: list[dict]) -> dict:
     """Raises on any failure (unreachable, model missing, malformed answer): the caller records no opinion."""
     t0 = time.time()
     d = (await agent().run(build_prompt(underlying, sig, bars))).output
-    return {"action": d.action, "reasoning": name_rules(d.reasoning, sig, bars)[:240].strip(), "verdict": rule_verdict(sig, bars),
-            "rule": rule_verdict(sig, bars), "model": MODEL, "ms": int((time.time() - t0) * 1000)}
+    v = rule_verdict(sig, bars)
+    return {"action": d.action, "reasoning": explain(sig, bars), "note": d.reasoning[:250].strip(), "verdict": v, "rule": v,
+            "model": MODEL, "ms": int((time.time() - t0) * 1000)}
