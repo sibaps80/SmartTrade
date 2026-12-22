@@ -228,7 +228,7 @@ function drawProfile(g, p, step, yOf, right, width, lineFrom, maxY) {
 var fpOff = 0;  // candles hidden at the right end while looking back in time (0 = follow the latest candle)
 let fpView = JSON.parse(localStorage.fpView || '{"n":0,"full":false}');
 const fpCount = (bw, len = Infinity) => Math.min(len, fpView.n || Math.max(3, Math.floor(bw / 110)));
-const fpControls = (scroll) => `<div class="row" style="margin-bottom:10px">${scroll ? '<button class="btn sm sec" data-s="-1">◀ Older</button><button class="btn sm sec" data-s="1">Newer ▶</button><button class="btn sm sec" data-s="0">Latest</button>' : ''}<button class="btn sm sec" data-z="in">+ Zoom in</button><button class="btn sm sec" data-z="out">− Zoom out</button><button class="btn sm sec" data-z="auto">Fit candles</button><button class="btn sm sec" data-z="full">${fpView.full ? 'Fit price to candles' : 'Show full value area'}</button></div>`;
+const fpControls = (scroll) => `<div class="row" style="margin-bottom:10px">${scroll ? '<button class="btn sm sec" data-s="-1">◀ Older</button><button class="btn sm sec" data-s="1">Newer ▶</button><button class="btn sm sec" data-s="0">Latest</button>' : ''}<button class="btn sm sec" data-z="in">+ Zoom in</button><button class="btn sm sec" data-z="out">− Zoom out</button><button class="btn sm sec" data-z="auto">Fit candles</button><button class="btn sm sec" data-z="full">${fpView.full ? 'Fit price to candles' : 'Show value-area edge'}</button></div>`;
 function wireFp(redraw) {
   document.querySelectorAll('[data-s]').forEach(b => b.onclick = () => {
     const cv = $('#hfp'), page = Math.max(1, Math.floor((fpView.n || Math.max(3, Math.floor((cv.clientWidth - 90) / 110))) / 2)), d = +b.dataset.s;
@@ -250,7 +250,7 @@ function wireFp(redraw) {
     else if (z === 'auto') fpView.n = 0;
     else fpView.full = !fpView.full;
     localStorage.fpView = JSON.stringify(fpView);
-    if (z === 'full') b.textContent = fpView.full ? 'Fit price to candles' : 'Show full value area';
+    if (z === 'full') b.textContent = fpView.full ? 'Fit price to candles' : 'Show value-area edge';
     redraw();
   });
 }
@@ -262,8 +262,11 @@ function renderFootprint(cv, bars, step, pos, prof, emptyText) {
   if (!vis.length) { const g = size(520); g.fillStyle = '#667085'; g.font = '14px sans-serif'; g.fillText(emptyText, 20, 40); return; }
   const rowKey = p => Math.floor(p / step + 1e-6);
   let top = Math.max(...vis.map(b => rowKey(b.h))), bot = Math.min(...vis.map(b => rowKey(b.l)));
-  if (fpView.full && prof) { top = Math.max(top, prof.hi); bot = Math.min(bot, prof.lo); }  // so VAH / VAL are on the chart
-  const rows = top - bot + 1, rh = fpView.full ? 16 : Math.min(44, 440 / rows), cw = bw / n;
+  if (fpView.full && prof) {  // so the value-area edge nearest the candles is on the chart (the far edge can be hundreds of rows away)
+    const gap = e => e > top ? e - top : e < bot ? bot - e : 0, near = gap(prof.hi) <= gap(prof.lo) ? prof.hi : prof.lo;
+    top = Math.max(top, near); bot = Math.min(bot, near);
+  }
+  const rows = top - bot + 1, rh = fpView.full ? Math.max(4, Math.min(16, 900 / rows)) : Math.min(44, 440 / rows), cw = bw / n;  // rows get thinner before the chart gets taller than ~900px
   const H = fpView.full ? Math.max(540, rows * rh + 100) : 540, g = size(H);
   const labels = rh >= 11 && cw >= 64, pad = cw >= 64 ? 4 : 1;  // numbers only when they fit
   const rowOf = p => top - rowKey(p);
