@@ -225,10 +225,11 @@ function drawProfile(g, p, step, yOf, right, width, lineFrom, maxY) {
 }
 
 /* View of the footprint: how many candles are shown (0 = fit the width) and whether the price axis is stretched to include the whole value area */
+const FP_AXIS = 56;  // width of the price axis at the right of the footprint
 var fpOff = 0;  // candles hidden at the right end while looking back in time (0 = follow the latest candle)
 let fpView = JSON.parse(localStorage.fpView || '{"n":0,"full":false}');
 const fpCount = (bw, len = Infinity) => Math.min(len, fpView.n || Math.max(3, Math.floor(bw / 110)));
-const fpControls = (scroll) => `<div class="row" style="margin-bottom:10px">${scroll ? '<button class="btn sm sec" data-s="-1">◀ Older</button><button class="btn sm sec" data-s="1">Newer ▶</button><button class="btn sm sec" data-s="0">Latest</button>' : ''}<button class="btn sm sec" data-z="in">+ Zoom in</button><button class="btn sm sec" data-z="out">− Zoom out</button><button class="btn sm sec" data-z="auto">Fit candles</button><button class="btn sm sec" data-z="full">${fpView.full ? 'Fit price to candles' : 'Show value-area edge'}</button></div>`;
+const fpControls = (scroll) => `<div class="row" style="margin-bottom:10px">${scroll ? '<button class="btn sm sec" data-s="-1">◀ Older</button><button class="btn sm sec" data-s="1">Newer ▶</button><button class="btn sm sec" data-s="0">Latest</button>' : ''}<button class="btn sm sec" data-z="in">+ Zoom in</button><button class="btn sm sec" data-z="out">− Zoom out</button><button class="btn sm sec" data-z="auto">Fit candles</button><button class="btn sm sec" data-z="full">${fpView.full ? 'Fit price to candles' : 'Show value-area edge'}</button>${scroll ? '<span class="hint">drag the price axis up / down to resize rows · double-click it to reset</span>' : ''}</div>`;
 function wireFp(redraw) {
   document.querySelectorAll('[data-s]').forEach(b => b.onclick = () => {
     const cv = $('#hfp'), page = Math.max(1, Math.floor((fpView.n || Math.max(3, Math.floor((cv.clientWidth - 90) / 110))) / 2)), d = +b.dataset.s;
@@ -238,16 +239,22 @@ function wireFp(redraw) {
   if (cv0 && $('[data-s]')) {
     const step = () => Math.max(1, Math.round(cv0.clientWidth / (fpView.n || Math.max(3, Math.floor((cv0.clientWidth - 90) / 110))) ));
     cv0.onwheel = e => { e.preventDefault(); const d = Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY; fpOff = Math.max(0, fpOff + (d > 0 ? -1 : 1)); redraw(); };
-    let x0 = null, o0 = 0;
-    cv0.onmousedown = e => { x0 = e.clientX; o0 = fpOff; };
-    window.addEventListener('mouseup', () => { x0 = null; });
-    cv0.onmousemove = e => { if (x0 == null) return; fpOff = Math.max(0, o0 + Math.round((e.clientX - x0) / step())); redraw(); };
+    let x0 = null, o0 = 0, y0 = null, rh0 = 0;
+    const onAxis = e => e.offsetX >= cv0.clientWidth - FP_AXIS;  // the price axis on the right: drag it to stretch / squeeze the rows
+    cv0.onmousedown = e => { if (onAxis(e)) { y0 = e.clientY; rh0 = +cv0.dataset.rh || 16; e.preventDefault(); } else { x0 = e.clientX; o0 = fpOff; } };
+    window.addEventListener('mouseup', () => { if (y0 != null) localStorage.fpView = JSON.stringify(fpView); x0 = y0 = null; });
+    cv0.ondblclick = e => { if (onAxis(e)) { delete fpView.rh; localStorage.fpView = JSON.stringify(fpView); redraw(); } };
+    cv0.onmousemove = e => {
+      if (y0 != null) { fpView.rh = Math.min(60, Math.max(3, rh0 * Math.exp((e.clientY - y0) / 150))); redraw(); return; }
+      if (x0 == null) { cv0.style.cursor = onAxis(e) ? 'ns-resize' : ''; return; }
+      fpOff = Math.max(0, o0 + Math.round((e.clientX - x0) / step())); redraw();
+    };
   }
   document.querySelectorAll('[data-z]').forEach(b => b.onclick = () => {
     const cv = $('#hfp'), cur = fpView.n || Math.max(3, Math.floor((cv.clientWidth - 90) / 110)), z = b.dataset.z;
     if (z === 'in') fpView.n = Math.max(3, Math.round(cur * 0.7));
     else if (z === 'out') fpView.n = Math.min(80, Math.round(cur * 1.4) + 1);
-    else if (z === 'auto') fpView.n = 0;
+    else if (z === 'auto') { fpView.n = 0; delete fpView.rh; }
     else fpView.full = !fpView.full;
     localStorage.fpView = JSON.stringify(fpView);
     if (z === 'full') b.textContent = fpView.full ? 'Fit price to candles' : 'Show value-area edge';
@@ -257,7 +264,7 @@ function wireFp(redraw) {
 function renderFootprint(cv, bars, step, pos, prof, emptyText) {
   const dpr = devicePixelRatio || 1, W = cv.clientWidth;
   const size = H => { cv.width = W * dpr; cv.height = H * dpr; cv.style.height = H + 'px'; const g = cv.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, W, H); return g; };
-  const pw = prof ? 90 : 0, ax = 56, bw = W - pw - ax;  // right: volume profile strip, then the price axis
+  const pw = prof ? 90 : 0, ax = FP_AXIS, bw = W - pw - ax;  // right: volume profile strip, then the price axis
   const n = fpCount(bw, bars.length); const vis = bars.slice(-n);
   if (!vis.length) { const g = size(520); g.fillStyle = '#667085'; g.font = '14px sans-serif'; g.fillText(emptyText, 20, 40); return; }
   const rowKey = p => Math.floor(p / step + 1e-6);
@@ -266,8 +273,8 @@ function renderFootprint(cv, bars, step, pos, prof, emptyText) {
     const gap = e => e > top ? e - top : e < bot ? bot - e : 0, near = gap(prof.hi) <= gap(prof.lo) ? prof.hi : prof.lo;
     top = Math.max(top, near); bot = Math.min(bot, near);
   }
-  const rows = top - bot + 1, rh = fpView.full ? Math.max(4, Math.min(16, 900 / rows)) : Math.min(44, 440 / rows), cw = bw / n;  // rows get thinner before the chart gets taller than ~900px
-  const H = fpView.full ? Math.max(540, rows * rh + 100) : 540, g = size(H);
+  const rows = top - bot + 1, rh = fpView.rh || (fpView.full ? Math.max(4, Math.min(16, 900 / rows)) : Math.min(44, 440 / rows)), cw = bw / n; cv.dataset.rh = rh;  // rows get thinner before the chart gets taller than ~900px
+  const H = fpView.full || fpView.rh ? Math.max(540, rows * rh + 100) : 540, g = size(H);
   const labels = rh >= 11 && cw >= 64, pad = cw >= 64 ? 4 : 1;  // numbers only when they fit
   const rowOf = p => top - rowKey(p);
   const yOf = p => ((top + 1) * step - p) / step * rh;  // exact price position
