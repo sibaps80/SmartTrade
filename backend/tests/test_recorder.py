@@ -33,3 +33,61 @@ def test_history_rebuilds_any_timeframe():
     assert len(build_history(ticks, 60, 1.0, 3, 0)["bars"]) == 3
     assert five["summary"]["volume"] == 11 and five["summary"]["empty_minutes"] == 3
     assert build_history([], 300, 1.0, 3, 0) == {"bars": [], "summary": None}
+
+
+def test_listener_gets_the_instruments_trades_depth_and_connection_state():
+    r = Recorder()
+    r.info = {s: {"ticks": 0, "last": None} for s in ("11", "22")}
+    got = []
+    r._status("subscribed")
+    stop = r.listen("11", got.append)
+    assert got == [{"type": "feed", "name": "ticks+depth5", "state": "subscribed", "detail": ""}]  # a new listener learns the state
+    r.on_packet(full(11, 100, 1000, 99, 100), 1.0)   # baseline: no trade, but the quote is passed on
+    r.on_packet(full(22, 500, 50, 499, 500), 1.1)    # other instrument: not for this listener
+    r.on_packet(full(11, 101, 1004, 100, 101), 2.0)  # 4 traded
+    r.on_packet(full(11, 101, 1004, 100, 101), 3.0)  # nothing traded
+    assert [e["type"] for e in got[1:]] == ["depth", "trade", "depth", "depth"]
+    trade = next(e for e in got if e["type"] == "trade")
+    assert (trade["ts"], trade["price"], trade["qty"]) == (2.0, 101.0, 4)
+    assert got[-1]["bids"] == [(100.0, 30)] and got[-1]["asks"] == [(101.0, 20)]
+    r._status("error", "dropped")
+    assert got[-1]["state"] == "error" and got[-1]["detail"] == "dropped"
+    n = len(got)
+    stop()
+    r.on_packet(full(11, 102, 1010, 101, 102), 4.0)
+    r._status("subscribed")
+    assert len(got) == n and len(r.buf) == 2           # stopped listening; the recorder itself still records
+
+
+def test_follow_passes_events_in_order_and_stops_listening_when_cancelled():
+    import asyncio
+
+    async def go():
+        r = Recorder()
+        r.info = {"11": {"ticks": 0, "last": None}}
+        seen = []
+
+        async def emit(ev):
+            seen.append(ev["type"])
+        task = asyncio.create_task(r.follow("11", emit))
+        await asyncio.sleep(0)
+        r.on_packet(full(11, 100, 1000, 99, 100), 1.0)
+        r.on_packet(full(11, 101, 1003, 100, 101), 2.0)
+        await asyncio.sleep(0.01)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return seen, r._listeners["11"]
+    seen, left = asyncio.run(go())
+    assert seen == ["depth", "trade", "depth"] and left == []
+
+
+def test_zero_price_packet_is_not_a_trade():
+    r = Recorder()
+    r.info = {"11": {"ticks": 0, "last": None}}
+    r.on_packet(full(11, 100, 1000, 99, 100), 1.0)
+    r.on_packet(full(11, 0, 1002, 0, 0), 2.0)   # bad packet: ignored, baseline unchanged
+    r.on_packet(full(11, 101, 1004, 100, 101), 3.0)
+    assert [(x[2], x[3]) for x in r.buf] == [(101.0, 4)]
+    t = 1_700_000_100 - 1_700_000_100 % 900
+    h = build_history([(t + 1, 0.0, 42, 0.0, 0.0), (t + 2, 100.0, 5, 99.0, 100.0)], 300, 1.0, 3, 0)
+    assert [(b["l"], b["volume"]) for b in h["bars"]] == [(100, 5)]

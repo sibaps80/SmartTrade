@@ -35,6 +35,8 @@ class Recorder:
         self.buf: list[tuple] = []
         self._vol: dict[str, int] = {}
         self._book: dict[str, tuple] = {}
+        self._listeners: dict[str, list] = {}   # security_id -> callbacks that get this instrument's events
+        self._feed_ev = None                     # last connection state, sent to every new listener
 
     def start(self, client_id: str, token: str):
         if self.task and not self.task.done() and token == self.token:
@@ -43,6 +45,34 @@ class Recorder:
             self.task.cancel()
         self.token = token
         self.task = asyncio.create_task(self._run(client_id, token))
+
+    def listen(self, sec: str, cb):
+        """Send trade/depth events of one instrument, and the connection state, to cb. Returns the function that stops it.
+        The trading engine uses this instead of opening its own Dhan connection."""
+        self._listeners.setdefault(sec, []).append(cb)
+        if self._feed_ev:
+            cb(self._feed_ev)
+
+        def stop():
+            if cb in self._listeners.get(sec, []):
+                self._listeners[sec].remove(cb)
+        return stop
+
+    async def follow(self, sec: str, emit):
+        """Feed one instrument's events to emit(event), in order, until cancelled."""
+        q: asyncio.Queue = asyncio.Queue()
+        stop = self.listen(sec, q.put_nowait)
+        try:
+            while True:
+                await emit(await q.get())
+        finally:
+            stop()
+
+    def _status(self, state: str, detail: str = ""):
+        self._feed_ev = {"type": "feed", "name": "ticks+depth5", "state": state, "detail": detail}
+        for cbs in self._listeners.values():
+            for cb in list(cbs):
+                cb(self._feed_ev)
 
     def status(self) -> dict:
         return {"state": self.state, "detail": self.detail, "instruments": list(self.info.values()), "unsaved": len(self.buf)}
@@ -56,6 +86,8 @@ class Recorder:
         if sec not in self.info:
             return
         _, ltp, _, vol = q
+        if ltp <= 0:  # Dhan sends a zero price in the first packets of the day: not a trade
+            return
         last = self._vol.get(sec)
         if last is not None and vol < last / 2:  # cumulative volume restarted: new session
             last = 0
@@ -64,6 +96,11 @@ class Recorder:
         bids, asks = parse_full_depth(m)
         if bids and asks:
             self._book[sec] = (bids[0][0], asks[0][0], sum(x for _, x in bids), sum(x for _, x in asks))
+        for cb in list(self._listeners.get(sec, [])):
+            if last is not None and vol > last:  # trade first: the engine classifies it against the quote from BEFORE this packet
+                cb({"type": "trade", "ts": ts, "price": round(ltp, 2), "qty": vol - last})
+            if bids and asks:
+                cb({"type": "depth", "bids": bids, "asks": asks})
         # first packet after (re)connect only sets the baseline
         if last is None or vol <= last:
             return
@@ -106,6 +143,7 @@ class Recorder:
             while True:
                 try:
                     self.state = "connecting"
+                    self._status("connecting")
                     subs = await self._subscribe_list()
                     day = roll_day(time.time())
                     async with websockets.connect(FEED.format(t=token, c=client_id), ping_interval=20, ping_timeout=60, open_timeout=15) as ws:
@@ -113,6 +151,7 @@ class Recorder:
                         self._book.clear()
                         await ws.send(json.dumps({"RequestCode": 21, "InstrumentCount": len(subs), "InstrumentList": subs}))
                         self.state, self.detail = "recording", ""
+                        self._status("subscribed")
                         while roll_day(time.time()) == day:
                             try:
                                 m = await asyncio.wait_for(ws.recv(), 60)
@@ -128,6 +167,7 @@ class Recorder:
                     self.state = "error"
                     self.detail = str(e).replace(token, "***")[:160] or type(e).__name__
                     print(f"recorder: {type(e).__name__}: {self.detail}", flush=True)
+                    self._status("error", self.detail)
                     await asyncio.sleep(10)
         finally:
             flusher.cancel()
@@ -137,6 +177,8 @@ def build_history(ticks: list[tuple], tf: int, row: float, ratio: float, min_vol
     """ticks: (ts, price, qty, bid, ask[, bid_qty, ask_qty]) in time order -> footprint bars for any timeframe / row size."""
     fb, bars, depth = FootprintBuilder(tf, row), [], None
     for ts, price, qty, bid, ask, *book in ticks:
+        if price <= 0:  # zero-price rows recorded before the recorder dropped them
+            continue
         closed = fb.on_trade(ts, price, qty, bid, ask)
         if closed:
             bars.append({**closed.to_dict(ratio, min_vol), "depth": depth})

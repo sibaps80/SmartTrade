@@ -84,6 +84,7 @@ async def login_dhan(b: DhanLogin, resp: Response):
     new_session(resp, {"dhan": {"client_id": b.client_id, "token": b.access_token}, "kite": None, "demo": False})
     recorder.start(b.client_id, b.access_token)
     chain.start(b.client_id, b.access_token)
+    refresh_feed({"client_id": b.client_id, "token": b.access_token})
     return {"ok": True, "profile": {k: prof.get(k) for k in ("dhanClientId", "tokenValidity", "activeSegment")}}
 
 
@@ -143,6 +144,7 @@ async def dhan_callback(tokenId: str, dhan_state: str | None = Cookie(default=No
     new_session(resp, {"dhan": {"client_id": got or entry["client_id"], "token": d["accessToken"]}, "kite": None, "demo": False})
     recorder.start(got or entry["client_id"], d["accessToken"])
     chain.start(got or entry["client_id"], d["accessToken"])
+    refresh_feed({"client_id": got or entry["client_id"], "token": d["accessToken"]})
     return resp
 
 
@@ -292,10 +294,27 @@ def start_engine(s: dict) -> dict:
     if simulated:
         feed_task = asyncio.create_task(simulator.run(engine.on_event, tick=settings.tick))
     else:
-        d = s["dhan"]
-        feed_task = asyncio.create_task(dhan_feed.run(d["client_id"], d["token"], settings.inst["dhan_security_id"],
-                                                       settings.inst["dhan_segment"], engine.on_event))
+        feed_task = launch_feed(s["dhan"])
     return snapshot()
+
+
+def launch_feed(d: dict) -> asyncio.Task:
+    """Live feed for the engine. The recorder already holds one Dhan connection with every trade and the 5 best quotes of
+    the four futures, so the engine listens to that. Dhan limits connections per account and drops extra ones.
+    An instrument the recorder does not subscribe to gets its own connection."""
+    sec = str(settings.inst["dhan_security_id"])
+    if sec in recorder.info:
+        return asyncio.create_task(recorder.follow(sec, engine.on_event))
+    return asyncio.create_task(dhan_feed.run(d["client_id"], d["token"], sec, settings.inst["dhan_segment"], engine.on_event))
+
+
+def refresh_feed(d: dict):
+    """A new Dhan login gives a new token. A feed that holds its own connection must reconnect with it."""
+    global feed_task
+    if engine and engine.running and not engine.simulated and feed_task and not feed_task.done() \
+            and str(settings.inst["dhan_security_id"]) not in recorder.info:
+        feed_task.cancel()
+        feed_task = launch_feed(d)
 
 
 @app.post("/api/engine/stop")
