@@ -344,6 +344,8 @@ function wireFp(redraw) {
     redraw();
   });
 }
+/* 13,910 -> 13.9k, 1,250,000 -> 1.3M: used in the footprint when the full number does not fit the cell */
+const fmtShort = v => { const a = Math.abs(v); const t = (x, d) => x.toFixed(d).replace(/\.0$/, ''); return a >= 1e6 ? t(v / 1e6, 1) + 'M' : a >= 1000 ? t(v / 1000, a >= 1e5 ? 0 : 1) + 'k' : String(Math.round(v)); };
 function renderFootprint(cv, bars, step, pos, prof, emptyText) {
   const dpr = devicePixelRatio || 1, W = cv.clientWidth;
   const size = H => { cv.width = W * dpr; cv.height = H * dpr; cv.style.height = H + 'px'; const g = cv.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, W, H); return g; };
@@ -367,6 +369,12 @@ function renderFootprint(cv, bars, step, pos, prof, emptyText) {
   const UP = '#2e9e6f', DOWN = '#e5484d', MUTED = '#667085', TEXT = '#1f2937', ZERO = '#b4bac4';
   g.translate(0, HDR);  // from here y = 0 is the top of the price grid; the header uses negative y
   g.font = '11px ui-monospace,Menlo,monospace'; g.textBaseline = 'middle';
+  // numbers in the cells: full when they fit, 13.9k when only the short form fits (zoom in for the exact figure), none when neither fits
+  let maxCell = 0;
+  for (const b of vis) { const a = {}; for (const [p, [sv, bv]] of Object.entries(b.levels)) { const r = rowOf(+p); (a[r] ||= [0, 0]); a[r][0] += sv; a[r][1] += bv; } for (const v of Object.values(a)) maxCell = Math.max(maxCell, v[0], v[1]); }
+  const fits = t => g.measureText(t).width <= colW - 6;
+  const num = !labels ? null : fits(fmt(maxCell, 0)) ? (v => fmt(v, 0)) : fits(fmtShort(maxCell)) ? fmtShort : null;
+  const fitNum = (v, w) => { const t = fmt(v, 0); return g.measureText(t).width <= w ? t : fmtShort(v); };
   if (prof) {  // value area shaded, and the VAH / POC / VAL lines BEHIND the cells so they never strike through the numbers
     const y1 = Math.max(0, yOf(prof.vah)), y2 = Math.min(rows * rh, yOf(prof.val));
     if (y2 > y1) { g.fillStyle = 'rgba(124,58,237,.04)'; g.fillRect(0, y1, W - ax, y2 - y1); }
@@ -390,9 +398,9 @@ function renderFootprint(cv, bars, step, pos, prof, emptyText) {
         g.strokeStyle = '#f59e0b'; g.lineWidth = 1.5; g.strokeRect(lx, y + 1, rx + colW - lx, h); g.lineWidth = 1;
         g.fillStyle = UP; g.beginPath(); g.moveTo(lx - 7, y + rh / 2 - 4); g.lineTo(lx - 1, y + rh / 2); g.lineTo(lx - 7, y + rh / 2 + 4); g.fill();
       }
-      if (!labels) continue;
-      g.textAlign = 'right'; g.fillStyle = poc ? '#111827' : si ? '#fff' : sv ? TEXT : ZERO; g.fillText(fmt(sv, 0), lx + colW - 4, y + rh / 2);
-      g.textAlign = 'left'; g.fillStyle = poc ? '#111827' : bi ? '#fff' : bv ? TEXT : ZERO; g.fillText(fmt(bv, 0), rx + 4, y + rh / 2);
+      if (!num) continue;
+      g.textAlign = 'right'; g.fillStyle = poc ? '#111827' : si ? '#fff' : sv ? TEXT : ZERO; g.fillText(num(sv), lx + colW - 4, y + rh / 2);
+      g.textAlign = 'left'; g.fillStyle = poc ? '#111827' : bi ? '#fff' : bv ? TEXT : ZERO; g.fillText(num(bv), rx + 4, y + rh / 2);
     }
     const col = b.c >= b.o ? UP : DOWN;   // the candle between the two columns
     g.strokeStyle = col; g.lineWidth = 1.5; g.beginPath(); g.moveTo(mid, yOf(b.h)); g.lineTo(mid, yOf(b.l)); g.stroke(); g.lineWidth = 1;
@@ -403,11 +411,11 @@ function renderFootprint(cv, bars, step, pos, prof, emptyText) {
       g.textAlign = 'center';
       if (hdrMode === 2) {
         g.font = '11px ui-sans-serif,system-ui,sans-serif'; g.fillStyle = MUTED; g.fillText('Volume', lc, y0 + 10); g.fillText('Delta', rc, y0 + 10); g.fillText('Cum Δ', mid, y0 + 44);
-        g.font = 'bold 13px ui-monospace,Menlo,monospace'; g.fillStyle = '#111827'; g.fillText(fmt(b.volume, 0), lc, y0 + 26);
-        g.fillStyle = sg(b.delta); g.fillText(fmt(b.delta, 0), rc, y0 + 26); g.fillStyle = sg(b.cvd); g.fillText(fmt(b.cvd, 0), mid, y0 + 60);
+        g.font = 'bold 13px ui-monospace,Menlo,monospace'; const hw = Math.min(colW + cdW + 2, cw - colW - cdW - 2) - 6; /* two neighbouring header values must not touch */ g.fillStyle = '#111827'; g.fillText(fitNum(b.volume, hw), lc, y0 + 26);
+        g.fillStyle = sg(b.delta); g.fillText(fitNum(b.delta, hw), rc, y0 + 26); g.fillStyle = sg(b.cvd); g.fillText(fitNum(b.cvd, cw - 8), mid, y0 + 60);
       } else {
-        g.font = '11px ui-monospace,Menlo,monospace'; g.fillStyle = MUTED; g.fillText('V ' + fmt(b.volume, 0), mid, y0 + 10);
-        g.fillStyle = sg(b.delta); g.fillText('Δ ' + fmt(b.delta, 0), mid, y0 + 26); g.fillStyle = sg(b.cvd); g.fillText('CVD ' + fmt(b.cvd, 0), mid, y0 + 42);
+        g.font = '11px ui-monospace,Menlo,monospace'; g.fillStyle = MUTED; g.fillText('V ' + fitNum(b.volume, cw - 28), mid, y0 + 10);
+        g.fillStyle = sg(b.delta); g.fillText('Δ ' + fitNum(b.delta, cw - 20), mid, y0 + 26); g.fillStyle = sg(b.cvd); g.fillText('CVD ' + fitNum(b.cvd, cw - 44), mid, y0 + 42);
       }
       g.font = '11px ui-monospace,Menlo,monospace';
     }
