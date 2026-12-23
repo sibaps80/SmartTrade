@@ -14,7 +14,7 @@ from . import db, instruments
 from .feed.dhan_feed import FEED, disconnect_reason, parse_full_depth, parse_quote
 from .orderflow.footprint import FootprintBuilder
 
-UNDERLYINGS = ["NIFTY", "BANKNIFTY", "SENSEX", "CRUDEOIL"]
+UNDERLYINGS = ["NIFTY", "BANKNIFTY", "SENSEX", "CRUDEOIL", "NATURALGAS"]
 
 
 def ist_day(ts: float) -> str:

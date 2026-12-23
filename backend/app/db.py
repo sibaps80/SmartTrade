@@ -29,6 +29,14 @@ DDL = [
     """CREATE TABLE IF NOT EXISTS signal_checks (
         security_id VARCHAR(20) NOT NULL, t DOUBLE NOT NULL, action VARCHAR(4) NOT NULL, confidence INT, reasoning VARCHAR(255),
         verdict VARCHAR(8) NOT NULL, model VARCHAR(64), ms INT, PRIMARY KEY (security_id, t))""",
+    """CREATE TABLE IF NOT EXISTS news_articles (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY, url_hash CHAR(40) NOT NULL, url VARCHAR(1000) NOT NULL, feed_id VARCHAR(40) NOT NULL,
+        publisher VARCHAR(80) NOT NULL, title VARCHAR(500) NOT NULL, summary TEXT, published_at DOUBLE NOT NULL, fetched_at DOUBLE NOT NULL,
+        undated BOOLEAN NOT NULL DEFAULT 0, instruments VARCHAR(80) NOT NULL DEFAULT '', event_type VARCHAR(24) NOT NULL, significance SMALLINT NOT NULL,
+        reliability SMALLINT NOT NULL, event_id BIGINT, raw MEDIUMTEXT, UNIQUE KEY (url_hash), KEY (published_at), KEY (event_id))""",
+    """CREATE TABLE IF NOT EXISTS news_feeds (
+        feed_id VARCHAR(40) PRIMARY KEY, name VARCHAR(80), url VARCHAR(500), last_checked DOUBLE, last_success DOUBLE, status VARCHAR(12),
+        error VARCHAR(255), etag VARCHAR(255), last_modified VARCHAR(80), items INT DEFAULT 0, new_total INT DEFAULT 0, fails INT DEFAULT 0)""",
     "ALTER TABLE signal_checks ADD COLUMN IF NOT EXISTS rule VARCHAR(8)",
     "ALTER TABLE signal_checks ADD COLUMN IF NOT EXISTS note VARCHAR(255)",
 ]
@@ -155,3 +163,51 @@ async def load_checks(security_id: str, start: float, end: float) -> dict:
         await cur.execute("SELECT t,action,reasoning,verdict,model,ms,rule,note FROM signal_checks WHERE security_id=%s AND t>=%s AND t<%s",
                           (security_id, start, end))
         return {t: {"action": a, "reasoning": rs, "verdict": v, "model": m, "ms": ms, "rule": rl, "note": nt} for t, a, rs, v, m, ms, rl, nt in await cur.fetchall()}
+
+
+# ---------------- news ----------------
+async def news_feed_load() -> dict:
+    if not _pool:
+        return {}
+    async with _pool.acquire() as c, c.cursor(aiomysql.DictCursor) as cur:
+        await cur.execute("SELECT * FROM news_feeds")
+        return {r["feed_id"]: r for r in await cur.fetchall()}
+
+
+async def news_feed_save(f: dict):
+    if not _pool:
+        return
+    cols = ["feed_id", "name", "url", "last_checked", "last_success", "status", "error", "etag", "last_modified", "items", "new_total", "fails"]
+    async with _pool.acquire() as c, c.cursor() as cur:
+        await cur.execute(f"REPLACE INTO news_feeds ({','.join(cols)}) VALUES ({','.join(['%s'] * len(cols))})", [f.get(k) for k in cols])
+
+
+async def news_insert(a: dict) -> int | None:
+    """Stores a new article; None if its URL is already stored."""
+    if not _pool:
+        return None
+    async with _pool.acquire() as c, c.cursor() as cur:
+        await cur.execute(
+            "INSERT IGNORE INTO news_articles (url_hash,url,feed_id,publisher,title,summary,published_at,fetched_at,undated,instruments,event_type,significance,reliability,raw)"
+            " VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+            (a["url_hash"], a["url"], a["feed_id"], a["publisher"], a["title"], a["summary"], a["published_at"], a["fetched_at"], a["undated"],
+             ",".join(a["instruments"]), a["event_type"], a["significance"], a["reliability"], a["raw"]))
+        if not cur.rowcount:
+            return None
+        await cur.execute("UPDATE news_articles SET event_id=%s WHERE id=%s", (a.get("event_id") or cur.lastrowid, cur.lastrowid))
+        return cur.lastrowid
+
+
+async def news_recent(since: float, limit: int = 600) -> list[dict]:
+    if not _pool:
+        return []
+    async with _pool.acquire() as c, c.cursor(aiomysql.DictCursor) as cur:
+        await cur.execute("SELECT id,feed_id,publisher,title,summary,url,published_at,fetched_at,undated,instruments,event_type,significance,reliability,event_id "
+                          "FROM news_articles WHERE published_at>=%s ORDER BY published_at DESC LIMIT %s", (since, limit))
+        return await cur.fetchall()
+
+
+async def news_purge(before: float):
+    if _pool:
+        async with _pool.acquire() as c, c.cursor() as cur:
+            await cur.execute("DELETE FROM news_articles WHERE published_at<%s", (before,))

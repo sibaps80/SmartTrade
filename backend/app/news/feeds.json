@@ -1,0 +1,24 @@
+{
+  "poll_seconds": 150,
+  "max_age_days": 3,
+  "feeds": [
+    {"id": "livemint-markets", "name": "LiveMint", "url": "https://www.livemint.com/rss/markets", "reliability": 75},
+    {"id": "et-markets", "name": "Economic Times", "url": "https://economictimes.indiatimes.com/markets/rssfeeds/1977021501.cms", "reliability": 75},
+    {"id": "et-stocks", "name": "Economic Times", "url": "https://economictimes.indiatimes.com/markets/stocks/rssfeeds/2146842.cms", "reliability": 75},
+    {"id": "bs-markets", "name": "Business Standard", "url": "https://www.business-standard.com/rss/markets-106.rss", "reliability": 75},
+    {"id": "zerodha-pulse", "name": "Zerodha Pulse", "url": "https://pulse.zerodha.com/feed.xml", "reliability": 60},
+    {"id": "bl-markets", "name": "The Hindu BusinessLine", "url": "https://www.thehindubusinessline.com/markets/feeder/default.rss", "reliability": 75},
+    {"id": "rbi-press", "name": "RBI", "url": "https://rbi.org.in/pressreleases_rss.xml", "reliability": 98, "naive_tz_offset": 19800, "poll_seconds": 60},
+    {"id": "fed-monetary", "name": "Federal Reserve", "url": "https://www.federalreserve.gov/feeds/press_monetary.xml", "reliability": 98, "poll_seconds": 60},
+    {"id": "fed-press", "name": "Federal Reserve", "url": "https://www.federalreserve.gov/feeds/press_all.xml", "reliability": 98, "poll_seconds": 60},
+    {"id": "eia-press", "name": "EIA", "url": "https://www.eia.gov/rss/press_rss.xml", "reliability": 98, "poll_seconds": 60},
+    {"id": "eia-today", "name": "EIA", "url": "https://www.eia.gov/rss/todayinenergy.xml", "reliability": 98, "poll_seconds": 60},
+    {"id": "oilprice", "name": "OilPrice.com", "url": "https://oilprice.com/rss/main", "reliability": 65},
+    {"id": "ngi", "name": "Natural Gas Intelligence", "url": "https://www.naturalgasintel.com/feed/", "reliability": 75},
+    {"id": "marketwatch", "name": "MarketWatch", "url": "https://feeds.content.dowjones.io/public/rss/mw_topstories", "reliability": 75},
+    {"id": "investing-commodities", "name": "Investing.com", "url": "https://www.investing.com/rss/news_11.rss", "reliability": 65},
+    {"id": "gn-opec", "name": "Google News", "url": "https://news.google.com/rss/search?q=OPEC+oil+production&hl=en-IN&gl=IN&ceid=IN:en", "reliability": 55, "google": true},
+    {"id": "gn-natgas", "name": "Google News", "url": "https://news.google.com/rss/search?q=natural+gas+storage+OR+LNG&hl=en-IN&gl=IN&ceid=IN:en", "reliability": 55, "google": true},
+    {"id": "gn-nifty", "name": "Google News", "url": "https://news.google.com/rss/search?q=Nifty+OR+Sensex+when:1d&hl=en-IN&gl=IN&ceid=IN:en", "reliability": 55, "google": true}
+  ]
+}

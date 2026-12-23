@@ -22,9 +22,9 @@ _lock = asyncio.Lock()
 
 # name -> (exchange, index segment, future segment, monthly_only)
 INDICES = {"NIFTY": ("NSE", "NSE_FNO", False), "BANKNIFTY": ("NSE", "NSE_FNO", True), "SENSEX": ("BSE", "BSE_FNO", True),
-           "CRUDEOIL": ("MCX", "MCX_COMM", True)}
-# P&L per point per order-quantity unit. MCX quantity is in lots; one CRUDEOIL lot = 100 barrels.
-MULTIPLIER = {"CRUDEOIL": 100}
+           "CRUDEOIL": ("MCX", "MCX_COMM", True), "NATURALGAS": ("MCX", "MCX_COMM", True)}
+# P&L per point per order-quantity unit. MCX quantity is in lots; one CRUDEOIL lot = 100 barrels, one NATURALGAS lot = 1250 mmBtu.
+MULTIPLIER = {"CRUDEOIL": 100, "NATURALGAS": 1250}
 
 
 async def _load() -> pd.DataFrame:

@@ -57,18 +57,83 @@ function loginView() {
   $('#back').onclick = () => { $('#oauth').style.display = ''; $('#tokbox').style.display = 'none'; };
 }
 
+/* ---------------- alert sound: a beep when a new signal appears, on any page ---------------- */
+const chime = { ctx: null, seen: null, on: localStorage.chime !== 'off' };
+function beep(side) {
+  if (!chime.on) return;
+  try {
+    const c = chime.ctx = chime.ctx || new (window.AudioContext || window.webkitAudioContext)();
+    if (c.state === 'suspended') c.resume();
+    [side > 0 ? [660, 880] : [880, 660], [side > 0 ? 880 : 660, side > 0 ? 1100 : 440]].forEach(([f0, f1], k) => {  // two rising (BUY) or falling (SELL) notes
+      const o = c.createOscillator(), v = c.createGain(), t = c.currentTime + k * 0.22;
+      o.type = 'sine'; o.frequency.setValueAtTime(f0, t); o.frequency.linearRampToValueAtTime(f1, t + 0.18);
+      v.gain.setValueAtTime(0.0001, t); v.gain.exponentialRampToValueAtTime(0.4, t + 0.02); v.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
+      o.connect(v); v.connect(c.destination); o.start(t); o.stop(t + 0.22);
+    });
+  } catch { /* no audio available */ }
+}
+document.addEventListener('click', () => { if (chime.on && !chime.ctx) { chime.ctx = new (window.AudioContext || window.webkitAudioContext)(); } }, { once: true });  // browsers allow sound only after a click
+async function pollChime() {
+  if (!$('#snd')) return;   // not logged in / login page
+  const sigs = await api('/signals'), now = [];
+  for (const [u, v] of Object.entries(sigs)) for (const x of v.signals) now.push([`${u}:${x.t}`, x, u]);
+  if (chime.seen) {
+    const fresh = now.filter(([k]) => !chime.seen.has(k));
+    if (fresh.length) { beep(fresh[fresh.length - 1][1].side); const [, x, u] = fresh[fresh.length - 1]; chime.last = `${u} ${x.side > 0 ? 'BUY' : 'SELL'} ${x.setup}`; if ($('#snd')) $('#snd').title = 'Last alert: ' + chime.last; }
+  }
+  chime.seen = new Set(now.map(a => a[0]));
+}
+setInterval(() => { if (!document.hidden) pollChime().catch(() => {}); }, 10000);
+
 /* ---------------- shell ---------------- */
 function shell(h) {
-  const tab = h.startsWith('#/backtest') ? 'backtest' : h.startsWith('#/settings') ? 'settings' : 'dashboard';
+  const tab = h.startsWith('#/backtest') ? 'backtest' : h.startsWith('#/settings') ? 'settings' : h.startsWith('#/news') ? 'news' : 'dashboard';
   const paper = state.settings.paper;
   app.innerHTML = `<nav><b>Smart Trader</b>
     <a href="#/dashboard" class="${tab === 'dashboard' ? 'on' : ''}">Orderflow</a>
+    <a href="#/news" class="${tab === 'news' ? 'on' : ''}">News</a>
     <a href="#/backtest" class="${tab === 'backtest' ? 'on' : ''}">Backtest</a>
     <a href="#/settings" class="${tab === 'settings' ? 'on' : ''}">Settings</a><span class="sp"></span>
     <span class="pill ${paper ? 'paper' : 'live'}">${paper ? 'PAPER' : 'LIVE'}</span>
-    <a id="out">Log out</a></nav><main id="main"></main>`;
+    <a id="snd" title="Beep when a new signal appears"></a><a id="out">Log out</a></nav><main id="main"></main>`;
+  const sndLabel = () => { $('#snd').textContent = chime.on ? '🔔 Sound on' : '🔕 Sound off'; };
+  sndLabel(); $('#snd').onclick = () => { chime.on = !chime.on; localStorage.chime = chime.on ? 'on' : 'off'; sndLabel(); if (chime.on) beep(1); };
   $('#out').onclick = async () => { await api('/auth/logout', 'POST'); location.hash = '#/login'; };
-  ({ dashboard: historyView, backtest, settings: settingsView })[tab]();
+  ({ dashboard: historyView, backtest, settings: settingsView, news: newsView })[tab]();
+}
+
+/* ---------------- news: collected from RSS feeds, tagged and scored by rules (no model yet) ---------------- */
+let newsTimer;
+async function newsView() {
+  $('#main').innerHTML = `<div class="card" style="margin-bottom:16px"><div class="row">
+    <div><label>Market</label><select id="nu"><option value="">All</option>${['NIFTY', 'BANKNIFTY', 'CRUDEOIL', 'NATURALGAS'].map(u => `<option>${u}</option>`).join('')}</select></div>
+    <div><label>Priority</label><select id="ns"><option value="0">All</option><option value="40">Medium and above</option><option value="60">High and above</option><option value="80">Critical only</option></select></div>
+    <div><label>Last</label><select id="nh"><option value="6">6 hours</option><option value="24" selected>24 hours</option><option value="72">3 days</option></select></div></div>
+    <div class="hint">One row per event: when several publishers report the same thing they are grouped, and the priority score rises. The score says how much attention the news deserves, not which way the market will move. Updated every 30 seconds.</div>
+    <div class="err" id="nerr"></div><div id="nlist" style="overflow:auto"></div></div>
+  <div class="card"><h3>Feeds</h3><div id="nfeeds" class="hint" style="overflow:auto">…</div></div>`;
+  const band = { Critical: 'sell', High: 'sell', Medium: '', Low: 'hint' };
+  const load = async () => {
+    if (!$('#nlist')) return clearInterval(newsTimer);
+    try {
+      const list = await api(`/news?instrument=${$('#nu').value}&min_score=${$('#ns').value}&hours=${$('#nh').value}&limit=150`);
+      $('#nerr').textContent = '';
+      $('#nlist').innerHTML = list.length ? `<table><tr><th>Time</th><th>Priority</th><th>Markets</th><th>Event</th><th>Headline</th><th>Publisher</th></tr>${list.map(x =>
+        `<tr><td>${x.undated ? '<span class="hint" title="the feed gave no time: shown at the time we fetched it">~</span>' : ''}${istTime(x.t)}</td>
+        <td class="${band[x.band]}"><b>${x.band}</b> <span class="hint">${x.score}</span></td><td>${x.instruments.join(' · ')}</td><td>${esc(x.event_type.replace(/_/g, ' ').toLowerCase())}</td>
+        <td><a href="${esc(x.url)}" target="_blank" rel="noopener noreferrer">${esc(x.title)}</a></td>
+        <td>${esc(x.publisher)}${x.publishers > 1 ? ` <span class="buy" title="reported by ${x.publishers} publishers">+${x.publishers - 1}</span>` : ''}</td></tr>`).join('')}</table>` : '<div class="hint">Nothing in this period.</div>';
+    } catch (e) { $('#nerr').textContent = e.message; }
+    try {
+      const f = await api('/news/feeds');
+      $('#nfeeds').innerHTML = `<table><tr><th>Feed</th><th>State</th><th>Last success</th><th>Items in feed</th><th>New since restart</th><th></th></tr>${f.map(x =>
+        `<tr><td>${esc(x.name)} <span class="hint">${esc(x.id)}</span></td><td class="${x.status === 'ok' ? 'buy' : x.status ? 'sell' : 'hint'}">${esc(x.status || 'waiting')}</td>
+        <td>${x.last_success ? new Date(x.last_success * 1000).toLocaleTimeString('en-IN', { hour12: false, timeZone: 'Asia/Kolkata' }) : '–'}</td><td>${x.items ?? '–'}</td><td>${x.new_total ?? 0}</td><td class="sell">${esc(x.error || '')}</td></tr>`).join('')}</table>`;
+    } catch { /* shown on the next refresh */ }
+  };
+  $('#nu').onchange = $('#ns').onchange = $('#nh').onchange = load;
+  clearInterval(newsTimer); newsTimer = setInterval(load, 30000);
+  load();
 }
 
 /* ---------------- settings: engine, strategy settings, order log ---------------- */
@@ -205,8 +270,10 @@ function volumeProfile(bars, step) {
   return { rows, max, lo, hi, pocK: poc, poc: poc * step, val: lo * step, vah: (hi + 1) * step };
 }
 const aiCell = (a, side) => a ? `<td title="${esc(a.model)} · ${a.ms} ms · the verdict and reason come from the measured rules; the model answered ${a.action}${a.note ? ': ' + esc(a.note) : ''}"><b class="${a.verdict === 'confirm' ? 'buy' : 'sell'}">${a.verdict === 'confirm' ? '✔ confirm' : '✖ reject'}</b>${(a.action === (side > 0 ? 'BUY' : 'SELL')) !== (a.verdict === 'confirm') ? ' <span class="sell">⚠ model disagrees</span>' : ''} <span class="hint">${esc(a.reasoning)}</span></td>` : '<td class="hint">–</td>';
+const ptMark = (hit, pt) => hit ? '<b class="buy">✓</b>' : pt.stopped ? '<b class="sell">✗</b>' : '<span class="hint">…</span>';
+const ptCell = x => x.pt ? `<td title="Point targets from the entry. ✓ reached before the strategy stop, ✗ stopped first, … still open">T1 ${fmt(x.pt.t1)} ${ptMark(x.pt.hit1, x.pt)}${x.pt.t2 ? `<br>T2 ${fmt(x.pt.t2)} ${ptMark(x.pt.hit2, x.pt)}` : ''}</td>` : `<td>${fmt(x.target)}</td>`;
 const signalRows = list => `<table><tr><th>Time</th>${list[0]?.u ? '<th>Market</th>' : ''}<th>Signal</th><th>Setup</th><th>Entry</th><th>Stop</th><th>Target</th><th>Result</th><th>AI check</th></tr>${list.slice().reverse().map(x =>
-  `<tr><td>${new Date(x.t * 1000).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' })}</td>${x.u ? `<td>${x.u}</td>` : ''}<td class="${x.side > 0 ? 'buy' : 'sell'}"><b>${x.side > 0 ? 'BUY' : 'SELL'}</b></td><td>${x.setup}</td><td>${fmt(x.entry)}</td><td>${fmt(x.stop)}</td><td>${fmt(x.target)}</td><td class="${x.r >= 0 ? 'buy' : 'sell'}">${x.result} ${x.r > 0 ? '+' : ''}${x.r}R</td>${aiCell(x.ai, x.side)}</tr>`).join('')}</table>`;
+  `<tr><td>${new Date(x.t * 1000).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' })}</td>${x.u ? `<td>${x.u}</td>` : ''}<td class="${x.side > 0 ? 'buy' : 'sell'}"><b>${x.side > 0 ? 'BUY' : 'SELL'}</b></td><td>${x.setup}</td><td>${fmt(x.entry)}</td><td>${fmt(x.stop)}</td>${ptCell(x)}<td class="${x.r >= 0 ? 'buy' : 'sell'}">${x.result} ${x.r > 0 ? '+' : ''}${x.r}R</td>${aiCell(x.ai, x.side)}</tr>`).join('')}</table>`;
 const profileText = p => `POC ${fmt(p.poc)} · VAH ${fmt(p.vah)} · VAL ${fmt(p.val)}`;
 /* histogram against the right edge (rows inside the value area darker) + POC / VAH / VAL lines */
 function drawProfile(g, p, step, yOf, right, width, lineFrom, maxY) {
@@ -318,12 +385,12 @@ window.addEventListener('resize', () => { $('#hc') && drawHistory(); });
 /* ---------------- recorded history ---------------- */
 let hist = { days: [], bars: [], end: 0, row: 10 };
 const istTime = t => new Date(t * 1000).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' });
-const defaultRow = u => ({ NIFTY: 10, BANKNIFTY: 10, SENSEX: 20, CRUDEOIL: 2 })[u];
+const defaultRow = u => ({ NIFTY: 10, BANKNIFTY: 10, SENSEX: 20, CRUDEOIL: 2, NATURALGAS: 0.2 })[u];
 
 async function historyView() {
   $('#main').innerHTML = `
   <div class="card" style="margin-bottom:16px">
-    <div class="row"><div><label>Market</label><select id="hu">${['NIFTY', 'BANKNIFTY', 'SENSEX', 'CRUDEOIL'].map(u => `<option>${u}</option>`).join('')}</select></div>
+    <div class="row"><div><label>Market</label><select id="hu">${['NIFTY', 'BANKNIFTY', 'SENSEX', 'CRUDEOIL', 'NATURALGAS'].map(u => `<option>${u}</option>`).join('')}</select></div>
     <div><label>Day</label><select id="hd"></select></div>
     <div><label>Timeframe</label><select id="htf">${[60, 180, 300, 900].map(v => `<option value="${v}" ${v === 300 ? 'selected' : ''}>${v / 60}m</option>`).join('')}</select></div>
     <div><label>Row size (pts)</label><input id="hrow" type="number" min="0.05" step="1" value="10"></div>
@@ -332,7 +399,7 @@ async function historyView() {
   <div class="card" style="margin-bottom:16px"><h3>Footprint · bid × ask (aggressor volume) · volume profile</h3>${fpControls(true)}<canvas id="hfp" height="540"></canvas><div class="hint mono" id="hvp"></div></div>
   <div class="card" style="margin-bottom:16px"><h3>Price (OHLC), volume and volume profile · click a candle to move the footprint there</h3><canvas id="hc" height="300"></canvas><div class="hint mono" id="hinfo"></div></div>
   <div class="card" style="margin-bottom:16px"><h3>Auction strategy signals for this day</h3><div class="hint" id="hsig"></div>
-    <h3 style="margin-top:16px">Alerts · all four markets, checked in the background (no orders placed)</h3><div id="sig" class="hint" style="overflow:auto;max-height:240px">No signal yet today.</div></div>
+    <h3 style="margin-top:16px">Alerts · all markets, checked in the background (no orders placed)</h3><div id="sig" class="hint" style="overflow:auto;max-height:240px">No signal yet today.</div></div>
   <div class="card"><h3>Recorder</h3><div id="rec" class="hint">…</div></div>`;
   wireFp(drawHistory);
   const fillDays = () => {
@@ -403,7 +470,8 @@ function drawHistory() {
   const n = hist.bars.length;
   $('#hvp').textContent = prof ? `Up to ${istTime(hist.bars[end - 1].t)} candle: ${profileText(prof)}${off ? ` · ${off} candles back, press Latest to follow live` : ''}` : '';
   if (!n) return;
-  const hi = Math.max(...hist.bars.map(b => b.h)), lo = Math.min(...hist.bars.map(b => b.l)), maxV = Math.max(...hist.bars.map(b => b.volume));
+  const tg = hist.signals.filter(x => x.pt && hist.bars.findIndex(b => b.t === x.t) < hist.end).flatMap(x => [x.pt.t1, x.pt.t2]).filter(v => v != null);  // targets stay on the scale
+  const hi = Math.max(...hist.bars.map(b => b.h), ...tg), lo = Math.min(...hist.bars.map(b => b.l), ...tg), maxV = Math.max(...hist.bars.map(b => b.volume));
   const pw = 110, cw = (W - pw) / n, Y = p => 8 + (hi - p) / ((hi - lo) || 1) * (ph - 16);
   g.fillStyle = 'rgba(42,91,215,.08)'; g.fillRect(Math.max(0, hist.end - shown) * cw, 0, Math.min(shown, hist.end) * cw, H);
   hist.bars.forEach((b, i) => {
@@ -418,7 +486,19 @@ function drawHistory() {
     g.fillStyle = x.side > 0 ? '#0f9d58' : '#d93025';
     g.fillText(x.side > 0 ? '▲' : '▼', i * cw + cw / 2, x.side > 0 ? Y(hist.bars[i].l) + 10 : Y(hist.bars[i].h) - 10);
   }
-  g.textAlign = 'left'; g.textBaseline = 'alphabetic';
+  g.textAlign = 'left'; g.textBaseline = 'alphabetic'; g.font = '10px sans-serif'; g.setLineDash([4, 3]);
+  for (const x of hist.signals) {  // point targets: a dotted line from the signal candle to where it was reached (or to the latest candle)
+    const i = hist.bars.findIndex(b => b.t === x.t); if (i < 0 || i >= hist.end || !x.pt) continue;
+    const j = x.pt.end ? Math.max(i, hist.bars.findIndex(b => b.t === x.pt.end)) : n - 1;
+    for (const [k, px, hit] of [['T1', x.pt.t1, x.pt.hit1], ['T2', x.pt.t2, x.pt.hit2]]) {
+      if (px == null) continue;
+      const x0 = i * cw + cw / 2, x1 = j * cw + cw / 2, y = Y(px);
+      g.strokeStyle = g.fillStyle = hit ? '#0f9d58' : '#98a2b3';
+      g.beginPath(); g.moveTo(x0, y); g.lineTo(Math.max(x1, x0 + 12), y); g.stroke();
+      g.fillText(`${k} ${fmt(px)}${hit ? ' ✓' : ''}`, x0 + 3, y - 3);
+    }
+  }
+  g.setLineDash([]);
   g.fillStyle = '#667085'; g.font = '11px sans-serif';
   g.fillText(fmt(hi), 2, 10); g.fillText(fmt(lo), 2, ph); g.fillText(istTime(hist.bars[0].t), 2, H - 2);
   g.textAlign = 'right'; g.fillText(istTime(hist.bars[n - 1].t), W - pw, H - 2);

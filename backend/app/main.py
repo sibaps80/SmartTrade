@@ -23,6 +23,7 @@ from .chain import ChainRecorder, ist
 from .engine import Engine
 from .feed import dhan_feed, simulator
 from .orderflow import auction
+from .news import collector as news_collector, rules as news_rules
 from .orderflow.signals import OFConfig
 from .recorder import Recorder, build_history
 from .verify import compare
@@ -35,6 +36,7 @@ async def _startup():
     await db.init()
     app.state.auto = asyncio.create_task(auto_start_loop())
     app.state.scan = asyncio.create_task(scan_loop())
+    app.state.news = asyncio.create_task(news_collector.loop())
     if advisor.ENABLED:
         app.state.advisor = asyncio.create_task(advisor_loop())
 
@@ -337,7 +339,7 @@ def snapshot() -> dict:
 
 
 # ---- background scan: auction signals for every recorded market ---------
-ROWS = {"NIFTY": 10, "BANKNIFTY": 10, "SENSEX": 20, "CRUDEOIL": 2}
+ROWS = {"NIFTY": 10, "BANKNIFTY": 10, "SENSEX": 20, "CRUDEOIL": 2, "NATURALGAS": 0.2}
 SIGNALS: dict[str, dict] = {}   # underlying -> {security_id, symbol, row, signals}
 _announced: set = set()
 ADVICE_Q: asyncio.Queue = asyncio.Queue()
@@ -368,6 +370,7 @@ async def scan_signals():
         ticks = await db.load_ticks(d["security_id"], start, start + 86400)
         h = await asyncio.to_thread(build_history, ticks, tf, row, cfg.imb_ratio, cfg.min_level_vol)
         sigs = await asyncio.to_thread(auction.run, h["bars"], row, tf, cfg, time.time(), auction.SESSIONS.get(u))
+        auction.mark_points(sigs, h["bars"], tf, u)
         checks = await db.load_checks(d["security_id"], start, start + 86400)
         for x in sigs:
             if x["t"] in checks:
@@ -389,6 +392,39 @@ async def scan_loop():
         except Exception as e:  # noqa: BLE001
             print("signal scan:", type(e).__name__, e, flush=True)
         await asyncio.sleep(30)
+
+
+# ---- news (phase 1-2: feeds, tags, event groups, priority score; no model yet) ----
+@app.get("/api/news")
+async def get_news(instrument: str = "", min_score: int = 0, hours: int = 24, limit: int = 100, s: dict = Depends(session)):
+    """Newest first, one row per event (the earliest article stands for it; `publishers` counts who reported it).
+    The score is computed now, so it falls as the news ages."""
+    if instrument and instrument.upper() not in news_rules.INSTRUMENTS:
+        raise HTTPException(400, "instrument must be " + ", ".join(news_rules.INSTRUMENTS))
+    now = time.time()
+    rows = await db.news_recent(now - min(max(hours, 1), 168) * 3600, 1500)
+    events: dict[int, list] = {}
+    for r in rows:
+        events.setdefault(r["event_id"], []).append(r)
+    out = []
+    for arts in events.values():
+        first = min(arts, key=lambda r: r["published_at"])
+        ins = sorted({i for r in arts for i in r["instruments"].split(",") if i})
+        if not ins or (instrument and instrument.upper() not in ins):
+            continue
+        pubs = len({r["publisher"] for r in arts})
+        sc = news_rules.score(max(r["significance"] for r in arts), max(r["reliability"] for r in arts), now - first["published_at"], pubs)
+        if sc >= min_score:
+            out.append({"event_id": first["event_id"], "t": first["published_at"], "title": first["title"], "url": first["url"], "publisher": first["publisher"],
+                        "publishers": pubs, "articles": len(arts), "instruments": ins, "event_type": first["event_type"], "undated": bool(first["undated"]),
+                        "score": sc, "band": news_rules.band(sc), "summary": first["summary"][:300]})
+    return sorted(out, key=lambda x: -x["t"])[:min(max(limit, 1), 300)]
+
+
+@app.get("/api/news/feeds")
+async def news_feeds(s: dict = Depends(session)):
+    return [{"id": f["id"], "name": f["name"], "enabled": f.get("enabled", True), **{k: news_collector.state.get(f["id"], {}).get(k) for k in ("status", "error", "last_success", "last_checked", "items", "new_total", "fails")}}
+            for f in (news_collector.cfg or news_collector.load_config())["feeds"]]
 
 
 @app.get("/api/signals")
@@ -513,7 +549,9 @@ async def history_bars(security_id: str, day: str, tf: int = 300, row: float = 1
     cfg = OFConfig(**settings.of)
     def build():
         h = build_history(ticks, tf, row, cfg.imb_ratio, cfg.min_level_vol)
-        return {**h, "signals": auction.run(h["bars"], row, tf, cfg, time.time(), auction.SESSIONS.get(u))}
+        sigs = auction.run(h["bars"], row, tf, cfg, time.time(), auction.SESSIONS.get(u))
+        auction.mark_points(sigs, h["bars"], tf, u)
+        return {**h, "signals": sigs}
     out = await asyncio.to_thread(build)
     checks = await db.load_checks(security_id, start, start + 86400)
     for x in out["signals"]:

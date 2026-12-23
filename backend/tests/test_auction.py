@@ -149,3 +149,30 @@ def test_a_reversal_can_come_on_the_candle_that_stops_the_old_trade():
     breakout = bar(12, 106.5, 108, 106.5, 108, {106: [20, 150], 107: [10, 200], 108: [5, 100]})
     out = trap_run([breakout, BACK])
     assert [(s["side"], s["result"]) for s in out] == [(1, "stop"), (-1, "open")]
+
+
+def test_point_targets_are_marked_reached_or_stopped_first():
+    from app.orderflow import auction
+    bar = lambda t, h, l: {"t": t, "h": h, "l": l}
+    buy = {"t": 0, "side": 1, "entry": 100.0, "stop": 90.0}
+    # +30 reached on the second candle after the signal, T2 (+120) never
+    bars = [bar(0, 101, 99), bar(300, 110, 95), bar(600, 131, 105), bar(900, 140, 120)]
+    sigs = [dict(buy)]
+    auction.mark_points(sigs, bars, 300, "NIFTY")
+    assert sigs[0]["pt"]["t1"] == 130.0 and sigs[0]["pt"]["hit1"] and sigs[0]["pt"]["end"] == 600
+    # BANKNIFTY has two targets; a candle that touches the stop and the target counts as stopped first
+    bars = [bar(0, 101, 99), bar(300, 185, 89)]
+    sigs = [dict(buy)]
+    auction.mark_points(sigs, bars, 300, "BANKNIFTY")
+    assert sigs[0]["pt"]["t1"] == 180.0 and sigs[0]["pt"]["t2"] == 220.0
+    assert sigs[0]["pt"]["stopped"] and not sigs[0]["pt"]["hit1"]
+    # SELL: targets below the entry
+    sell = [{"t": 0, "side": -1, "entry": 100.0, "stop": 110.0}]
+    auction.mark_points(sell, [bar(300, 105, 69)], 300, "NIFTY")
+    assert sell[0]["pt"]["t1"] == 70.0 and sell[0]["pt"]["hit1"]
+
+
+def test_natural_gas_is_recorded_and_has_a_row_size_and_session():
+    from app import instruments, main, recorder
+    assert "NATURALGAS" in recorder.UNDERLYINGS and "NATURALGAS" in instruments.INDICES
+    assert main.ROWS["NATURALGAS"] > 0 and "NATURALGAS" in main.auction.SESSIONS

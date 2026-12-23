@@ -10,7 +10,7 @@ from .footprint import FootprintBar
 from .signals import OFConfig
 
 # (no new trade from, close everything at), IST. Same hours the paper engine uses.
-SESSIONS = {"NIFTY": ("15:00", "15:15"), "BANKNIFTY": ("15:00", "15:15"), "SENSEX": ("15:00", "15:15"), "CRUDEOIL": ("23:00", "23:15")}
+SESSIONS = {"NIFTY": ("15:00", "15:15"), "BANKNIFTY": ("15:00", "15:15"), "SENSEX": ("15:00", "15:15"), "CRUDEOIL": ("23:00", "23:15"), "NATURALGAS": ("23:00", "23:15")}
 
 WARMUP_SEC = 3600        # no signals until the day has an hour of profile
 EXHAUSTION_RATIO = 0.25  # extreme row holds under this share of an average row
@@ -159,6 +159,32 @@ def evaluate_bar(prior: list[FootprintBar], b: FootprintBar, depth: float | None
 def _hhmm(ts: float) -> str:
     t = time.gmtime(ts + 19800)
     return f"{t.tm_hour:02d}:{t.tm_min:02d}"
+
+
+# Point targets (T1, T2) from entry, per market. NATURALGAS is a first guess: no data recorded yet to check it against.
+POINTS = {"NIFTY": (30, None), "BANKNIFTY": (80, 120), "SENSEX": (100, None), "CRUDEOIL": (25, None), "NATURALGAS": (3, None)}
+
+
+def mark_points(sigs: list[dict], bars: list[dict], tf: int, underlying: str) -> None:
+    """Adds x["pt"] = {t1, t2, hit1, hit2, stopped} to each signal: did price reach the point targets from the entry
+    (the close of the signal candle) before the strategy stop? A candle that touches both counts as stopped first."""
+    p1, p2 = POINTS.get(underlying, (None, None))
+    if not p1:
+        return
+    for x in sigs:
+        s, t1, t2 = x["side"], x["entry"] + x["side"] * p1, x["entry"] + x["side"] * p2 if p2 else None
+        pt = x["pt"] = {"t1": t1, "t2": t2, "hit1": False, "hit2": False, "stopped": False, "end": None}
+        for b in bars:
+            if b["t"] < x["t"] + tf:
+                continue
+            if (b["l"] <= x["stop"]) if s > 0 else (b["h"] >= x["stop"]):
+                pt["stopped"], pt["end"] = True, b["t"]
+                break
+            pt["hit1"] = pt["hit1"] or ((b["h"] >= t1) if s > 0 else (b["l"] <= t1))
+            pt["hit2"] = bool(t2) and (pt["hit2"] or ((b["h"] >= t2) if s > 0 else (b["l"] <= t2)))
+            if pt["hit1"] and (pt["hit2"] or not t2):
+                pt["end"] = b["t"]
+                break
 
 
 def run(dicts: list[dict], row: float, tf: int, cfg: OFConfig, now: float, session: tuple[str, str] | None = None) -> list[dict]:
