@@ -359,17 +359,17 @@ function renderFootprint(cv, bars, step, pos, prof, emptyText) {
   const rows = top - bot + 1, rh = fpView.rh || (fpView.full ? Math.max(4, Math.min(16, 900 / rows)) : Math.min(44, 440 / rows)), cw = bw / n; cv.dataset.rh = rh;  // rows get thinner before the chart gets taller than ~900px
   const hdrMode = cw >= 96 ? 2 : cw >= 52 ? 1 : 0, HDR = [0, 50, 70][hdrMode];   // header above each candle: Volume / Delta / Cum Δ
   const H = (fpView.full || fpView.rh ? Math.max(540, rows * rh + 100) : 540) + HDR, g = size(H);
-  g.fillStyle = '#0b0e13'; g.fillRect(0, 0, W, H);   // dark panel, like DEXT
+  g.fillStyle = '#fff'; g.fillRect(0, 0, W, H);   // white background
   const cdW = Math.max(6, Math.min(22, cw * 0.13)), pad = cw >= 64 ? 3 : 1, colW = (cw - cdW - 2 * pad - 4) / 2;   // sell column | candle | buy column
   const labels = rh >= 11 && colW >= 28;  // numbers only when they fit
   const rowOf = p => top - rowKey(p);
   const yOf = p => ((top + 1) * step - p) / step * rh;  // exact price position
-  const UP = '#3fa37f', DOWN = '#e5484d', MUTED = '#8b919b', TEXT = '#e3e6ea';
+  const UP = '#2e9e6f', DOWN = '#e5484d', MUTED = '#667085', TEXT = '#1f2937', ZERO = '#b4bac4';
   g.translate(0, HDR);  // from here y = 0 is the top of the price grid; the header uses negative y
   g.font = '11px ui-monospace,Menlo,monospace'; g.textBaseline = 'middle';
   if (prof) {  // value area shaded, and the VAH / POC / VAL lines BEHIND the cells so they never strike through the numbers
     const y1 = Math.max(0, yOf(prof.vah)), y2 = Math.min(rows * rh, yOf(prof.val));
-    if (y2 > y1) { g.fillStyle = 'rgba(140,120,255,.07)'; g.fillRect(0, y1, W - ax, y2 - y1); }
+    if (y2 > y1) { g.fillStyle = 'rgba(124,58,237,.04)'; g.fillRect(0, y1, W - ax, y2 - y1); }
     for (const [, price, col] of valueLevels(prof, step)) {
       const y = yOf(price); if (y < 0 || y > rows * rh) continue;
       g.strokeStyle = col; g.lineWidth = 1.5; g.globalAlpha = 0.9; g.setLineDash([7, 4]); g.beginPath(); g.moveTo(0, y); g.lineTo(W - ax, y); g.stroke(); g.setLineDash([]); g.globalAlpha = 1; g.lineWidth = 1;
@@ -377,22 +377,22 @@ function renderFootprint(cv, bars, step, pos, prof, emptyText) {
   }
   vis.forEach((b, i) => {
     const x = i * cw, mid = x + cw / 2, lx = x + pad, rx = mid + cdW / 2 + 2, agg = {};
-    if (i && b.day && vis[i - 1].day && b.day !== vis[i - 1].day) { g.save(); g.strokeStyle = '#4b5563'; g.setLineDash([4, 4]); g.beginPath(); g.moveTo(x, -HDR); g.lineTo(x, H - HDR); g.stroke(); g.restore(); g.fillStyle = MUTED; g.textAlign = 'left'; g.fillText(b.day, x + 4, 8); }
+    if (i && b.day && vis[i - 1].day && b.day !== vis[i - 1].day) { g.save(); g.strokeStyle = '#98a2b3'; g.setLineDash([4, 4]); g.beginPath(); g.moveTo(x, -HDR); g.lineTo(x, H - HDR); g.stroke(); g.restore(); g.fillStyle = MUTED; g.textAlign = 'left'; g.fillText(b.day, x + 4, 8); }
     for (const [p, [sv, bv]] of Object.entries(b.levels)) { const r = rowOf(+p); (agg[r] ||= [0, 0]); agg[r][0] += sv; agg[r][1] += bv; }
     const maxv = Math.max(1, ...Object.values(agg).flat());
     const buyI = new Set(b.buy_imb.map(p => rowOf(p))), sellI = new Set(b.sell_imb.map(p => rowOf(p)));
     const pocR = b.poc != null ? rowOf(b.poc) : -1;
     for (const [r, [sv, bv]] of Object.entries(agg)) {
       const y = r * rh, h = rh - 2, poc = +r === pocR, bi = buyI.has(+r), si = sellI.has(+r);
-      g.fillStyle = poc ? '#ebe7f4' : si ? DOWN : `rgba(229,72,77,${0.1 + 0.55 * sv / maxv})`; g.fillRect(lx, y + 1, colW, h);   // sell (bid) side, left
-      g.fillStyle = poc ? '#ebe7f4' : bi ? UP : `rgba(63,163,127,${0.08 + 0.5 * bv / maxv})`; g.fillRect(rx, y + 1, colW, h);  // buy (ask) side, right
+      g.fillStyle = poc ? '#fff1cc' : si ? DOWN : `rgba(229,72,77,${0.07 + 0.4 * sv / maxv})`; g.fillRect(lx, y + 1, colW, h);   // sell (bid) side, left
+      g.fillStyle = poc ? '#fff1cc' : bi ? UP : `rgba(46,158,111,${0.07 + 0.4 * bv / maxv})`; g.fillRect(rx, y + 1, colW, h);  // buy (ask) side, right
       if (poc) {  // point of control: bright cells in an orange frame, with a marker
         g.strokeStyle = '#f59e0b'; g.lineWidth = 1.5; g.strokeRect(lx, y + 1, rx + colW - lx, h); g.lineWidth = 1;
         g.fillStyle = UP; g.beginPath(); g.moveTo(lx - 7, y + rh / 2 - 4); g.lineTo(lx - 1, y + rh / 2); g.lineTo(lx - 7, y + rh / 2 + 4); g.fill();
       }
       if (!labels) continue;
-      g.textAlign = 'right'; g.fillStyle = poc ? '#111827' : si ? '#fff' : sv ? TEXT : '#5b6270'; g.fillText(fmt(sv, 0), lx + colW - 4, y + rh / 2);
-      g.textAlign = 'left'; g.fillStyle = poc ? '#111827' : bi ? '#fff' : bv ? TEXT : '#5b6270'; g.fillText(fmt(bv, 0), rx + 4, y + rh / 2);
+      g.textAlign = 'right'; g.fillStyle = poc ? '#111827' : si ? '#fff' : sv ? TEXT : ZERO; g.fillText(fmt(sv, 0), lx + colW - 4, y + rh / 2);
+      g.textAlign = 'left'; g.fillStyle = poc ? '#111827' : bi ? '#fff' : bv ? TEXT : ZERO; g.fillText(fmt(bv, 0), rx + 4, y + rh / 2);
     }
     const col = b.c >= b.o ? UP : DOWN;   // the candle between the two columns
     g.strokeStyle = col; g.lineWidth = 1.5; g.beginPath(); g.moveTo(mid, yOf(b.h)); g.lineTo(mid, yOf(b.l)); g.stroke(); g.lineWidth = 1;
@@ -403,7 +403,7 @@ function renderFootprint(cv, bars, step, pos, prof, emptyText) {
       g.textAlign = 'center';
       if (hdrMode === 2) {
         g.font = '11px ui-sans-serif,system-ui,sans-serif'; g.fillStyle = MUTED; g.fillText('Volume', lc, y0 + 10); g.fillText('Delta', rc, y0 + 10); g.fillText('Cum Δ', mid, y0 + 44);
-        g.font = 'bold 13px ui-monospace,Menlo,monospace'; g.fillStyle = '#f1f3f5'; g.fillText(fmt(b.volume, 0), lc, y0 + 26);
+        g.font = 'bold 13px ui-monospace,Menlo,monospace'; g.fillStyle = '#111827'; g.fillText(fmt(b.volume, 0), lc, y0 + 26);
         g.fillStyle = sg(b.delta); g.fillText(fmt(b.delta, 0), rc, y0 + 26); g.fillStyle = sg(b.cvd); g.fillText(fmt(b.cvd, 0), mid, y0 + 60);
       } else {
         g.font = '11px ui-monospace,Menlo,monospace'; g.fillStyle = MUTED; g.fillText('V ' + fmt(b.volume, 0), mid, y0 + 10);
@@ -414,8 +414,8 @@ function renderFootprint(cv, bars, step, pos, prof, emptyText) {
   });
   if (prof) drawProfile(g, prof, step, yOf, W - ax - 2, pw - 6, 0, rows * rh, false);
   // price axis on the right: a label every few rows, plus the last price in a box
-  g.fillStyle = '#9aa0a6'; g.textAlign = 'left'; g.textBaseline = 'middle'; g.font = '11px ui-monospace,Menlo,monospace';
-  g.strokeStyle = '#262b36'; g.beginPath(); g.moveTo(W - ax, -HDR); g.lineTo(W - ax, rows * rh); g.stroke();
+  g.fillStyle = '#667085'; g.textAlign = 'left'; g.textBaseline = 'middle'; g.font = '11px ui-monospace,Menlo,monospace';
+  g.strokeStyle = '#eaecf0'; g.beginPath(); g.moveTo(W - ax, -HDR); g.lineTo(W - ax, rows * rh); g.stroke();
   for (let r = 0; r <= rows; r += Math.max(1, Math.ceil(14 / rh))) g.fillText(fmt((top + 1 - r) * step, step < 1 ? 2 : step % 1 ? 1 : 0), W - ax + 5, r * rh);
   if (prof) for (const [label, price, col] of valueLevels(prof, step)) {  // name and price of each level in a coloured tag on the axis
     const y = yOf(price); if (y < 0 || y > rows * rh) continue;
