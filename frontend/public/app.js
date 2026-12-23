@@ -363,10 +363,11 @@ function renderFootprint(cv, bars, step, pos, prof, emptyText) {
       g.fillStyle = buyI.has(+r) ? '#0f9d58' : '#344054'; g.textAlign = 'left'; g.fillText(fmt(bv, 0), x + cw / 2 + 4, y + rh / 2);
     }
     g.fillStyle = b.c >= b.o ? '#0f9d58' : '#d93025'; g.fillRect(x + 1, Math.min(yOf(b.o), yOf(b.c)), 3, Math.max(2, Math.abs(yOf(b.c) - yOf(b.o))));
-    if (i % Math.ceil(44 / cw) === 0) { g.fillStyle = '#344054'; g.textAlign = 'center'; g.fillText(istTime(b.t), x + cw / 2, H - 56); }  // time axis
+    if (i % Math.ceil(44 / cw) === 0) { g.fillStyle = '#344054'; g.textAlign = 'center'; g.fillText(istTime(b.t), x + cw / 2, H - 8); }  // time axis
     if (cw < 64) return;
-    g.textAlign = 'center'; g.fillStyle = b.delta >= 0 ? '#0f9d58' : '#d93025'; g.fillText('Δ ' + fmt(b.delta, 0), x + cw / 2, H - 38);
-    g.fillStyle = '#667085'; g.fillText('CVD ' + fmt(b.cvd, 0), x + cw / 2, H - 20); g.fillText('V ' + fmt(b.volume, 0), x + cw / 2, H - 4);
+    const yb = (rowOf(b.l) + 1) * rh;  // delta, CVD and volume right under the candle's lowest row
+    g.textAlign = 'center'; g.fillStyle = b.delta >= 0 ? '#0f9d58' : '#d93025'; g.fillText('Δ ' + fmt(b.delta, 0), x + cw / 2, yb + 10);
+    g.fillStyle = b.cvd >= 0 ? '#0f9d58' : '#d93025'; g.fillText('CVD ' + fmt(b.cvd, 0), x + cw / 2, yb + 24); g.fillStyle = '#667085'; g.fillText('V ' + fmt(b.volume, 0), x + cw / 2, yb + 38);
   });
   if (prof) drawProfile(g, prof, step, yOf, W - ax - 2, pw - 6, 0, rows * rh);
   // price axis on the right: a label every few rows, plus the last price in a box
