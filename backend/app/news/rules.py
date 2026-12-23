@@ -49,14 +49,42 @@ def tag(title: str) -> tuple[list[str], str, int]:
     return ins, best[0], best[1]
 
 
-def tokens(title: str) -> set[str]:
-    return {w for w in re.findall(r"[a-z0-9]+", title.lower()) if len(w) > 2 and w not in STOP}
+WRAPUP = re.compile(r"\b(?:sensex|nifty|dalal street)\b.*\b(?:points?|session|early trade|opening|closing|settles?|ends?|closes?|today|bleeds|rebounds?)\b|stock market today|closing bell", re.I)
 
 
-def same_event(a: set[str], b: set[str]) -> bool:
-    """Two headlines report the same event when they share at least three meaningful words and most of the shorter one."""
-    common = len(a & b)
-    return common >= 3 and common / max(1, min(len(a), len(b))) >= 0.6 or (common >= 2 and common / max(1, len(a | b)) >= 0.7)
+UP = {"rises", "rise", "gains", "gain", "climbs", "climb", "jumps", "jump", "surges", "surge", "rallies", "rally", "higher", "up", "positive", "bullish", "advances", "rebounds", "rebound"}
+DOWN = {"falls", "fall", "drops", "drop", "slips", "slip", "tumbles", "tumble", "slides", "slide", "declines", "decline", "lower", "down", "negative", "bearish", "sinks", "sink", "losses", "slumps", "slump"}
+
+
+def signature(title: str) -> tuple[set[str], list[float], bool, int]:
+    """(meaningful words, numbers in the headline, is it a daily market wrap-up, direction +1 / -1 / 0).
+    Years and spans like "52-week" are not counted as numbers."""
+    words = {w for w in re.findall(r"[a-z0-9]+", title.lower()) if len(w) > 2 and w not in STOP}
+    plain = re.sub(r"\b\d+-(?:week|day|month|year)s?\b", " ", title, flags=re.I)
+    nums = [float(n.replace(",", "")) for n in re.findall(r"\d[\d,]*\.?\d*", plain) if len(n.replace(",", "").split(".")[0]) >= 2]
+    up, down = bool(words & UP), bool(words & DOWN)
+    return words, [n for n in nums if not 1900 <= n <= 2100], bool(WRAPUP.search(title)), (1 if up and not down else -1 if down and not up else 0)
+
+
+def _close(x: float, y: float) -> bool:
+    """Index levels within 1%; smaller numbers (points, paise) within 2, so "134 points" and "133 points" match."""
+    return abs(x - y) <= (0.01 * max(x, y) if max(x, y) >= 1000 else max(2.0, 0.02 * max(x, y)))
+
+
+def same_event(a, b) -> bool:
+    """Two headlines (as signatures) report the same event when they share most of their meaningful words, they do not point in opposite
+    directions (rises / falls), and their numbers agree: every number of the one with fewer numbers has a close match in the other.
+    Daily market wrap-ups all look alike, so a wrap-up with numbers never joins one without."""
+    (wa, na, ua, da), (wb, nb, ub, db_) = a, b
+    common = len(wa & wb)
+    if not (common >= 3 and common / max(1, min(len(wa), len(wb))) >= 0.7 or (common >= 2 and common / max(1, len(wa | wb)) >= 0.7)):
+        return False
+    if da * db_ < 0:
+        return False
+    if na and nb:
+        few, many = (na, nb) if len(na) <= len(nb) else (nb, na)
+        return all(any(_close(x, y) for y in many) for x in few)
+    return not ((ua or ub) and bool(na) != bool(nb))
 
 
 def freshness(age_sec: float) -> float:

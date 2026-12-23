@@ -396,13 +396,14 @@ async def scan_loop():
 
 # ---- news (phase 1-2: feeds, tags, event groups, priority score; no model yet) ----
 @app.get("/api/news")
-async def get_news(instrument: str = "", min_score: int = 0, hours: int = 24, limit: int = 100, s: dict = Depends(session)):
+async def get_news(instrument: str = "", min_score: int = 0, hours: int = 24, limit: int = 100, start: float = 0, end: float = 0, s: dict = Depends(session)):
     """Newest first, one row per event (the earliest article stands for it; `publishers` counts who reported it).
-    The score is computed now, so it falls as the news ages."""
+    The score is computed now, so it falls as the news ages. With `start` (and `end`, default a day later) it is the history of that period
+    for the chart, and each score is the one the news had when it came out."""
     if instrument and instrument.upper() not in news_rules.INSTRUMENTS:
         raise HTTPException(400, "instrument must be " + ", ".join(news_rules.INSTRUMENTS))
     now = time.time()
-    rows = await db.news_recent(now - min(max(hours, 1), 168) * 3600, 1500)
+    rows = await db.news_recent(start, 3000, end or start + 86400) if start else await db.news_recent(now - min(max(hours, 1), 168) * 3600, 1500)
     events: dict[int, list] = {}
     for r in rows:
         events.setdefault(r["event_id"], []).append(r)
@@ -413,7 +414,7 @@ async def get_news(instrument: str = "", min_score: int = 0, hours: int = 24, li
         if not ins or (instrument and instrument.upper() not in ins):
             continue
         pubs = len({r["publisher"] for r in arts})
-        sc = news_rules.score(max(r["significance"] for r in arts), max(r["reliability"] for r in arts), now - first["published_at"], pubs)
+        sc = news_rules.score(max(r["significance"] for r in arts), max(r["reliability"] for r in arts), (0 if start else now - first["published_at"]), pubs)
         if sc >= min_score:
             out.append({"event_id": first["event_id"], "t": first["published_at"], "title": first["title"], "url": first["url"], "publisher": first["publisher"],
                         "publishers": pubs, "articles": len(arts), "instruments": ins, "event_type": first["event_type"], "undated": bool(first["undated"]),

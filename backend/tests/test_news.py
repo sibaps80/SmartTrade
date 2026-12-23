@@ -56,9 +56,19 @@ def test_google_news_headline_gives_the_real_publisher():
 
 
 def test_same_event_from_two_publishers_is_grouped_and_confirmation_raises_the_score():
-    a, b = rules.tokens("OPEC+ agrees to deepen oil output cuts from February"), rules.tokens("OPEC plus agrees deeper oil output cuts starting February")
+    a, b = rules.signature("OPEC+ agrees to deepen oil output cuts from February"), rules.signature("OPEC plus agrees deeper oil output cuts starting February")
     assert rules.same_event(a, b)
-    assert not rules.same_event(a, rules.tokens("RBI keeps repo rate unchanged for fourth meeting"))
+    assert not rules.same_event(a, rules.signature("RBI keeps repo rate unchanged for fourth meeting"))
+    # daily wrap-ups look alike: they only group when the numbers agree
+    sg = rules.signature
+    assert rules.same_event(sg("Sensex gains 134 points, Nifty settles above 25,500 amid caution"), sg("Sensex Rises 134 Points, Nifty Settles Above 25,520 as caution persists"))
+    assert not rules.same_event(sg("Stock Market Today: Sensex Rises 134 Points, Nifty Settles Above 25,500"), sg("Stock market today: Dalal Street bleeds for third straight session, Nifty settles lower"))
+    assert not rules.same_event(sg("Sensex gains 134 points, Nifty settles above 25,500 in volatile session"), sg("Sensex Rebounds 406 Points, Nifty Settles Above 8,000 in volatile session"))
+    assert rules.same_event(sg("Sensex, Nifty extend losses as rising crude oil prices weigh on markets"), sg("Sensex, Nifty extend losses as rising oil prices weigh on markets"))
+    assert rules.same_event(sg("OPEC+ agrees to cut output by 1.2 million barrels a day"), sg("OPEC plus agrees deeper output cut, barrels a day"))
+    assert not rules.same_event(sg("Rupee rises 14 paise to 92.54 against US dollar in early trade"), sg("Rupee falls 14 paise to 92.54 against US dollar in early trade"))
+    assert not rules.same_event(sg("Nifty 19900 PE 29 DEC 2026: Option Premium, OI & Price"), sg("Nifty 17000 PE 29 DEC 2026: Option Premium, OI & Price"))
+    assert not rules.same_event(sg("Positive Breakout: These 4 stocks closed above their 200-day moving average"), sg("Negative Breakout: These 4 stocks closed below their 200-day moving average"))
     one, two = rules.score(85, 98, 60, 1), rules.score(85, 98, 60, 2)
     assert one == 78 and two > one and rules.band(two) == "Critical" and rules.band(one) == "High"
     assert rules.score(85, 98, 24 * 3600, 1) < rules.score(85, 98, 60, 1)
@@ -114,10 +124,12 @@ def test_collector_stores_new_articles_once_groups_events_and_records_feed_failu
 def test_news_api_gives_one_row_per_event_with_confirmation_and_filters(monkeypatch):
     from app import main
     now = time.time()
+    asked = []
     row = lambda i, pub, title, ins, ev, age, sig=85, rel=90: {"id": i, "feed_id": "f", "publisher": pub, "title": title, "summary": "", "url": f"https://x/{i}", "published_at": now - age,
         "fetched_at": now, "undated": 0, "instruments": ins, "event_type": "OPEC_DECISION", "significance": sig, "reliability": rel, "event_id": ev}
 
-    async def recent(since, limit=600):
+    async def recent(since, limit=600, until=None):
+        asked.append((since, until))
         return [row(1, "Reuters", "OPEC+ deepens cuts", "CRUDEOIL", 1, 120), row(2, "Mint", "OPEC plus deeper output cuts", "CRUDEOIL", 1, 60),
                 row(3, "Mint", "Celebrity news", "", 3, 30, 20, 60), row(4, "ET", "RBI holds repo rate", "NIFTY,BANKNIFTY", 4, 30)]
     monkeypatch.setattr(main.db, "news_recent", recent)
@@ -127,3 +139,6 @@ def test_news_api_gives_one_row_per_event_with_confirmation_and_filters(monkeypa
     assert crude["publishers"] == 2 and crude["articles"] == 2 and crude["title"] == "OPEC+ deepens cuts" and crude["band"] in ("High", "Critical")
     assert [x["event_id"] for x in asyncio.run(main.get_news(instrument="banknifty", s={}))] == [4]
     assert asyncio.run(main.get_news(min_score=95, s={})) == []
+    # history for the chart: the period asked for, and the score the news had when it came out (not decayed by today's clock)
+    old = asyncio.run(main.get_news(instrument="CRUDEOIL", start=now - 5 * 86400, s={}))
+    assert asked[-1] == (now - 5 * 86400, now - 4 * 86400) and old and old[0]["score"] >= 70

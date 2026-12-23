@@ -112,6 +112,7 @@ async function newsView() {
     <div class="hint">One row per event: when several publishers report the same thing they are grouped, and the priority score rises. The score says how much attention the news deserves, not which way the market will move. Updated every 30 seconds.</div>
     <div class="err" id="nerr"></div><div id="nlist" style="overflow:auto"></div></div>
   <div class="card"><h3>Feeds</h3><div id="nfeeds" class="hint" style="overflow:auto">…</div></div>`;
+  if (localStorage.newsU) { $('#nu').value = localStorage.newsU; localStorage.removeItem('newsU'); }
   const band = { Critical: 'sell', High: 'sell', Medium: '', Low: 'hint' };
   const load = async () => {
     if (!$('#nlist')) return clearInterval(newsTimer);
@@ -383,7 +384,7 @@ function renderFootprint(cv, bars, step, pos, prof, emptyText) {
 window.addEventListener('resize', () => { $('#hc') && drawHistory(); });
 
 /* ---------------- recorded history ---------------- */
-let hist = { days: [], bars: [], end: 0, row: 10 };
+let hist = { days: [], bars: [], end: 0, row: 10, news: [], newsKey: '', newsAt: 0, pins: [] };
 const istTime = t => new Date(t * 1000).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' });
 const defaultRow = u => ({ NIFTY: 10, BANKNIFTY: 10, SENSEX: 20, CRUDEOIL: 2, NATURALGAS: 0.2 })[u];
 
@@ -397,7 +398,7 @@ async function historyView() {
     <div><button class="btn sm" id="hgo">Reload</button></div></div>
     <div class="hint" id="hsum"></div><div class="err" id="herr"></div></div>
   <div class="card" style="margin-bottom:16px"><h3>Footprint · bid × ask (aggressor volume) · volume profile</h3>${fpControls(true)}<canvas id="hfp" height="540"></canvas><div class="hint mono" id="hvp"></div></div>
-  <div class="card" style="margin-bottom:16px"><h3>Price (OHLC), volume and volume profile · click a candle to move the footprint there</h3><canvas id="hc" height="300"></canvas><div class="hint mono" id="hinfo"></div></div>
+  <div class="card" style="margin-bottom:16px"><h3>Price (OHLC), volume and volume profile · click a candle to move the footprint there · <span style="color:#9c27b0">⚡</span> click for news</h3><canvas id="hc" height="300"></canvas><div class="hint mono" id="hinfo"></div></div>
   <div class="card" style="margin-bottom:16px"><h3>Auction strategy signals for this day</h3><div class="hint" id="hsig"></div>
     <h3 style="margin-top:16px">Alerts · all markets, checked in the background (no orders placed)</h3><div id="sig" class="hint" style="overflow:auto;max-height:240px">No signal yet today.</div></div>
   <div class="card"><h3>Recorder</h3><div id="rec" class="hint">…</div></div>`;
@@ -414,6 +415,10 @@ async function historyView() {
   $('#hu').onchange = () => { localStorage.chartU = $('#hu').value; $('#hd').innerHTML = ''; fillDays(); loadHistory(); };
   $('#hd').onchange = $('#htf').onchange = $('#hrow').onchange = $('#hgo').onclick = loadHistory;
   $('#hc').onclick = $('#hc').onmousemove = e => {
+    const pin = hist.pins.find(p => Math.hypot(e.offsetX - p.x, e.offsetY - p.y) <= 11);
+    $('#hc').style.cursor = pin ? 'pointer' : '';
+    if (e.type === 'click') { if (pin) return showNews(pin); closeNews(); }
+    if (pin) return;
     if (!hist.bars.length) return;
     const i = Math.min(hist.bars.length - 1, Math.floor(e.offsetX / ($('#hc').clientWidth - 110) * hist.bars.length)), b = hist.bars[i];
     $('#hinfo').textContent = `${istTime(b.t)}  O ${fmt(b.o)}  H ${fmt(b.h)}  L ${fmt(b.l)}  C ${fmt(b.c)}  Vol ${fmt(b.volume, 0)}  Delta ${fmt(b.delta, 0)}`;
@@ -429,14 +434,42 @@ async function historyView() {
   } catch (e) { $('#herr').textContent = e.message; }
 }
 
+async function loadChartNews(sel) {  // news of this market and day for the price chart: reloaded when the market/day changes, else once a minute
+  const key = `${$('#hu').value}|${sel.day}`;
+  if (hist.newsKey === key && Date.now() - hist.newsAt < 60000) return;
+  try {
+    const t0 = Date.parse(sel.day + 'T00:00:00+05:30') / 1000, u = $('#hu').value === 'SENSEX' ? 'NIFTY' : $('#hu').value;
+    hist.news = await api(`/news?instrument=${u}&min_score=40&start=${t0}&end=${t0 + 86400}&limit=300`);
+  } catch { hist.news = []; }
+  hist.newsKey = key; hist.newsAt = Date.now();
+}
+const ago = t => { const m = Math.max(0, Math.round((Date.now() / 1000 - t) / 60)); return m < 60 ? `${m} min ago` : m < 2880 ? `${Math.round(m / 60)} hours ago` : `${Math.round(m / 1440)} days ago`; };
+function closeNews() { const p = $('#npop'); if (p) p.remove(); }
+function showNews(pin) {  // card like TradingView's "Latest updates", above the clicked marker
+  closeNews();
+  const cv = $('#hc'), box = cv.parentElement; box.style.position = 'relative';
+  const d = document.createElement('div'); d.id = 'npop';
+  d.style.cssText = 'position:absolute;z-index:5;width:310px;background:#131313;color:#d1d4dc;border-radius:14px;border-left:6px solid #9c27b0;padding:14px 16px;box-shadow:0 6px 24px rgba(0,0,0,.45);font-size:13px';
+  d.innerHTML = `<div style="display:flex;align-items:center;gap:10px;margin-bottom:10px"><span style="width:26px;height:26px;border-radius:50%;border:2px solid #9c27b0;color:#9c27b0;display:flex;align-items:center;justify-content:center">⚡</span><b style="font-size:17px">Latest updates</b><span style="margin-left:auto;cursor:pointer;color:#888" id="nclose">✕</span></div>` +
+    pin.items.slice(0, 4).map(x => `<div style="margin-bottom:12px"><div style="color:#8a8f99;font-size:12px">${ago(x.t)} · ${istTime(x.t)} · ${esc(x.publisher)}${x.publishers > 1 ? ` +${x.publishers - 1}` : ''} · ${x.band}</div>
+      <a href="${esc(x.url)}" target="_blank" rel="noopener noreferrer" style="color:#e8eaed;font-size:15px;font-weight:600;text-decoration:none;line-height:1.35;display:block;margin-top:2px">${esc(x.title)}</a></div>`).join('') +
+    `<a href="#/news" id="nall" style="color:#d1d4dc;text-decoration:none">${pin.items.length > 4 ? `+${pin.items.length - 4} more · ` : ''}See all ›</a>`;
+  box.appendChild(d);
+  d.querySelector('#nclose').onclick = closeNews;
+  d.querySelector('#nall').onclick = () => { localStorage.newsU = $('#hu').value === 'SENSEX' ? 'NIFTY' : $('#hu').value; };
+  const left = Math.min(Math.max(8, cv.offsetLeft + pin.x - 155), cv.offsetLeft + cv.clientWidth - 320);
+  d.style.left = left + 'px'; d.style.top = Math.max(4, cv.offsetTop + pin.y - d.offsetHeight - 14) + 'px';
+}
+
 async function loadHistory(quiet) {  // quiet = live refresh: keep what is on screen and the scroll position
   const sel = hist.days.find(d => d.underlying === $('#hu').value && d.day === $('#hd').value);
-  if (!quiet) { fpOff = 0; hist.bars = []; hist.signals = []; $('#herr').textContent = ''; $('#hsum').textContent = ''; $('#hinfo').textContent = ''; $('#hsig').textContent = ''; }
+  if (!quiet) { fpOff = 0; hist.bars = []; hist.signals = []; hist.news = []; hist.newsKey = ''; hist.pins = []; closeNews(); $('#herr').textContent = ''; $('#hsum').textContent = ''; $('#hinfo').textContent = ''; $('#hsig').textContent = ''; }
   if (!sel) { $('#hsum').textContent = 'Nothing recorded yet for this underlying.'; return drawHistory(); }
   try {
     hist.row = +$('#hrow').value;
     const r = await api(`/history/bars?security_id=${sel.security_id}&day=${sel.day}&tf=${$('#htf').value}&row=${hist.row}&u=${$('#hu').value}`);
     hist.bars = r.bars; hist.signals = r.signals || [];
+    await loadChartNews(sel);
     const total = hist.signals.reduce((a, x) => a + x.r, 0);
     $('#hsig').innerHTML = hist.signals.length ? `${hist.signals.length} signals · total ${fmt(total)}R before costs` + signalRows(hist.signals) : 'No signal on this day.';
     const s = r.summary;
@@ -485,6 +518,19 @@ function drawHistory() {
     const i = hist.bars.findIndex(b => b.t === x.t); if (i < 0 || i >= hist.end) continue;
     g.fillStyle = x.side > 0 ? '#0f9d58' : '#d93025';
     g.fillText(x.side > 0 ? '▲' : '▼', i * cw + cw / 2, x.side > 0 ? Y(hist.bars[i].l) + 10 : Y(hist.bars[i].h) - 10);
+  }
+  hist.pins = [];  // news: one purple ⚡ per candle that has news, under the price area
+  const tf0 = +$('#htf').value, pinAt = new Map();
+  for (const x of hist.news) {
+    const i = hist.bars.findIndex(b => x.t >= b.t && x.t < b.t + tf0); if (i < 0 || i >= hist.end) continue;
+    if (!pinAt.has(i)) pinAt.set(i, []); pinAt.get(i).push(x);
+  }
+  for (const [i, items] of pinAt) {
+    const px = i * cw + cw / 2, py = ph - 5;
+    hist.pins.push({ x: px, y: py, items: items.sort((a, b) => b.t - a.t) });
+    g.fillStyle = '#9c27b0'; g.beginPath(); g.arc(px, py, 8, 0, 7); g.fill();
+    g.fillStyle = '#fff'; g.beginPath(); [[1.5, -5], [-3.5, 1], [-0.5, 1], [-1.5, 5], [3.5, -1.5], [0.5, -1.5]].forEach(([dx, dy], k) => k ? g.lineTo(px + dx, py + dy) : g.moveTo(px + dx, py + dy)); g.fill();
+    if (items.length > 1) { g.fillStyle = '#d93025'; g.beginPath(); g.arc(px + 7, py - 7, 5, 0, 7); g.fill(); g.fillStyle = '#fff'; g.font = '8px sans-serif'; g.textAlign = 'center'; g.fillText(items.length, px + 7, py - 6); }
   }
   g.textAlign = 'left'; g.textBaseline = 'alphabetic'; g.font = '10px sans-serif'; g.setLineDash([4, 3]);
   for (const x of hist.signals) {  // point targets: a dotted line from the signal candle to where it was reached (or to the latest candle)

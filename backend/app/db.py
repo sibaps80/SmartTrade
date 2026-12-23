@@ -1,9 +1,11 @@
 """MariaDB storage: candle cache + trade/event journal. Optional: if the DB is down, the app still works."""
 import os
+import warnings
 import aiomysql
 import pandas as pd
 
 _pool = None
+warnings.filterwarnings("ignore", message="Duplicate entry")   # INSERT IGNORE of a news URL we already have is normal
 
 DDL = [
     """CREATE TABLE IF NOT EXISTS candles (
@@ -194,16 +196,17 @@ async def news_insert(a: dict) -> int | None:
              ",".join(a["instruments"]), a["event_type"], a["significance"], a["reliability"], a["raw"]))
         if not cur.rowcount:
             return None
-        await cur.execute("UPDATE news_articles SET event_id=%s WHERE id=%s", (a.get("event_id") or cur.lastrowid, cur.lastrowid))
-        return cur.lastrowid
+        new_id = cur.lastrowid   # read before the next statement resets it
+        await cur.execute("UPDATE news_articles SET event_id=%s WHERE id=%s", (a.get("event_id") or new_id, new_id))
+        return new_id
 
 
-async def news_recent(since: float, limit: int = 600) -> list[dict]:
+async def news_recent(since: float, limit: int = 600, until: float | None = None) -> list[dict]:
     if not _pool:
         return []
     async with _pool.acquire() as c, c.cursor(aiomysql.DictCursor) as cur:
         await cur.execute("SELECT id,feed_id,publisher,title,summary,url,published_at,fetched_at,undated,instruments,event_type,significance,reliability,event_id "
-                          "FROM news_articles WHERE published_at>=%s ORDER BY published_at DESC LIMIT %s", (since, limit))
+                          "FROM news_articles WHERE published_at>=%s AND published_at<%s ORDER BY published_at DESC LIMIT %s", (since, until or 1e12, limit))
         return await cur.fetchall()
 
 

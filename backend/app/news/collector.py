@@ -116,9 +116,9 @@ async def fetch(client: httpx.AsyncClient, feed: dict, st: dict) -> bytes | None
 
 def link_to_events(a: dict, recent: list[dict]):
     """Sets a["event_id"] when a recent article from a different headline reports the same event."""
-    toks = rules.tokens(a["title"])
+    toks = rules.signature(a["title"])
     for r in recent:
-        if r["id"] and rules.same_event(toks, r["toks"]) and (set(a["instruments"]) & set(r["instruments"]) or not a["instruments"] and not r["instruments"]):
+        if r["id"] and abs(a["published_at"] - r["t"]) <= 8 * 3600 and rules.same_event(toks, r["toks"]) and (set(a["instruments"]) & set(r["instruments"]) or not a["instruments"] and not r["instruments"]):
             a["event_id"] = r["event_id"]
             return
 
@@ -141,7 +141,7 @@ async def poll_feed(client, feed: dict, now: float, max_age_days: float, recent:
                 a["id"] = await db.news_insert(a)
                 if a["id"]:
                     new += 1
-                    recent.append({"id": a["id"], "event_id": a.get("event_id") or a["id"], "toks": rules.tokens(a["title"]), "instruments": a["instruments"]})
+                    recent.append({"id": a["id"], "event_id": a.get("event_id") or a["id"], "toks": rules.signature(a["title"]), "t": a["published_at"], "instruments": a["instruments"]})
                     a["event_id"] = a.get("event_id") or a["id"]
         st.update(status="ok", error=None, last_success=now, fails=0, new_total=st["new_total"] + new)
         return new
@@ -168,7 +168,7 @@ async def poll_once(client, now: float | None = None) -> int:
     if not feeds:
         return 0
     rows = await db.news_recent(now - 12 * 3600)
-    recent = [{"id": r["id"], "event_id": r["event_id"], "toks": rules.tokens(r["title"]), "instruments": [x for x in r["instruments"].split(",") if x]} for r in rows]
+    recent = [{"id": r["id"], "event_id": r["event_id"], "toks": rules.signature(r["title"]), "t": r["published_at"], "instruments": [x for x in r["instruments"].split(",") if x]} for r in rows]
     sem = asyncio.Semaphore(4)
 
     async def one(f):
