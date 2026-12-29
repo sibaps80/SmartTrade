@@ -297,7 +297,7 @@ function drawProfile(g, p, step, yOf, right, width, lineFrom, maxY, lines = true
 /* View of the footprint: how many candles are shown (0 = fit the width) and whether the price axis is stretched to include the whole value area */
 const FP_AXIS = 86;  // width of the price axis at the right of the footprint
 var fpOff = 0;  // candles hidden at the right end while looking back in time (0 = follow the latest candle)
-let fpView = JSON.parse(localStorage.fpView || '{"n":0,"full":false}');
+let fpView = JSON.parse(localStorage.fpView2 || '{"n":0,"full":false}');
 const fpCount = (bw, len = Infinity) => Math.min(len, fpView.n || Math.max(3, Math.floor(bw / 110)));
 const fpControls = (scroll) => `<div class="row" style="margin-bottom:10px">${scroll ? '<button class="btn sm sec" data-s="-1">◀ Older</button><button class="btn sm sec" data-s="1">Newer ▶</button><button class="btn sm sec" data-s="0">Latest</button>' : ''}<button class="btn sm sec" data-z="in">+ Zoom in</button><button class="btn sm sec" data-z="out">− Zoom out</button><button class="btn sm sec" data-z="auto">Fit candles</button><button class="btn sm sec" data-z="full">${fpView.full ? 'Fit price to candles' : 'Show value-area edge'}</button>${scroll ? '<span class="hint">pinch (two fingers) to make candles bigger / smaller · two-finger swipe to scroll · drag the price axis to resize rows · double-click it to reset</span>' : ''}</div>`;
 function wireFp(redraw) {
@@ -315,7 +315,7 @@ function wireFp(redraw) {
         const k = Math.exp(-Math.max(-30, Math.min(30, e.deltaY)) * 0.012), cur = fpView.nf || fpView.n || Math.max(3, Math.floor((cv0.clientWidth - 90) / 110));
         fpView.nf = Math.min(80, Math.max(3, cur / k)); fpView.n = Math.round(fpView.nf);
         fpView.rh = Math.min(60, Math.max(3, (+cv0.dataset.rh || 16) * k));
-        localStorage.fpView = JSON.stringify(fpView); redraw(); return;
+        localStorage.fpView2 = JSON.stringify(fpView); redraw(); return;
       }
       acc += Math.abs(e.deltaX) > Math.abs(e.deltaY) ? e.deltaX : e.deltaY;  // two-finger scroll: one candle per 40 px, so a trackpad swipe is not too fast
       const c = Math.trunc(acc / 40); if (!c) return;
@@ -324,8 +324,8 @@ function wireFp(redraw) {
     let x0 = null, o0 = 0, y0 = null, rh0 = 0;
     const onAxis = e => e.offsetX >= cv0.clientWidth - FP_AXIS;  // the price axis on the right: drag it to stretch / squeeze the rows
     cv0.onmousedown = e => { if (onAxis(e)) { y0 = e.clientY; rh0 = +cv0.dataset.rh || 16; e.preventDefault(); } else { x0 = e.clientX; o0 = fpOff; } };
-    window.addEventListener('mouseup', () => { if (y0 != null) localStorage.fpView = JSON.stringify(fpView); x0 = y0 = null; });
-    cv0.ondblclick = e => { if (onAxis(e)) { delete fpView.rh; localStorage.fpView = JSON.stringify(fpView); redraw(); } };
+    window.addEventListener('mouseup', () => { if (y0 != null) localStorage.fpView2 = JSON.stringify(fpView); x0 = y0 = null; });
+    cv0.ondblclick = e => { if (onAxis(e)) { delete fpView.rh; localStorage.fpView2 = JSON.stringify(fpView); redraw(); } };
     cv0.onmousemove = e => {
       if (y0 != null) { fpView.rh = Math.min(60, Math.max(3, rh0 * Math.exp((e.clientY - y0) / 150))); redraw(); return; }
       if (x0 == null) { cv0.style.cursor = onAxis(e) ? 'ns-resize' : ''; return; }
@@ -339,7 +339,7 @@ function wireFp(redraw) {
     else if (z === 'out') fpView.n = Math.min(80, Math.round(cur * 1.4) + 1);
     else if (z === 'auto') { fpView.n = 0; delete fpView.rh; }
     else fpView.full = !fpView.full;
-    localStorage.fpView = JSON.stringify(fpView);
+    localStorage.fpView2 = JSON.stringify(fpView);
     if (z === 'full') b.textContent = fpView.full ? 'Fit price to candles' : 'Show value-area edge';
     redraw();
   });
@@ -443,9 +443,9 @@ function renderFootprint(cv, bars, step, pos, prof, emptyText) {
 window.addEventListener('resize', () => { $('#hc') && drawHistory(); });
 
 /* ---------------- recorded history ---------------- */
-let hist = { days: [], bars: [], end: 0, row: 10, news: [], newsKey: '', newsAt: 0, pins: [] };
+let hist = { days: [], bars: [], prev: [], prevKey: '', end: 0, row: 10, news: [], newsKey: '', newsAt: 0, pins: [] };
 const istTime = t => new Date(t * 1000).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' });
-const defaultRow = u => ({ NIFTY: 10, BANKNIFTY: 10, SENSEX: 20, CRUDEOIL: 2, NATURALGAS: 0.2 })[u];
+const defaultRow = u => ({ NIFTY: 5, BANKNIFTY: 10, SENSEX: 10, CRUDEOIL: 2, NATURALGAS: 0.2 })[u];
 
 async function historyView() {
   $('#main').innerHTML = `
@@ -522,12 +522,19 @@ function showNews(pin) {  // card like TradingView's "Latest updates", above the
 
 async function loadHistory(quiet) {  // quiet = live refresh: keep what is on screen and the scroll position
   const sel = hist.days.find(d => d.underlying === $('#hu').value && d.day === $('#hd').value);
-  if (!quiet) { fpOff = 0; hist.bars = []; hist.signals = []; hist.news = []; hist.newsKey = ''; hist.pins = []; closeNews(); $('#herr').textContent = ''; $('#hsum').textContent = ''; $('#hinfo').textContent = ''; $('#hsig').textContent = ''; }
+  if (!quiet) { fpOff = 0; hist.bars = []; hist.prev = []; hist.prevKey = ''; hist.signals = []; hist.news = []; hist.newsKey = ''; hist.pins = []; closeNews(); $('#herr').textContent = ''; $('#hsum').textContent = ''; $('#hinfo').textContent = ''; $('#hsig').textContent = ''; }
   if (!sel) { $('#hsum').textContent = 'Nothing recorded yet for this underlying.'; return drawHistory(); }
   try {
     hist.row = +$('#hrow').value;
     const r = await api(`/history/bars?security_id=${sel.security_id}&day=${sel.day}&tf=${$('#htf').value}&row=${hist.row}&u=${$('#hu').value}`);
     hist.bars = r.bars; hist.signals = r.signals || [];
+    for (const b of hist.bars) b.day = sel.day;
+    const pd = hist.days.filter(d => d.underlying === sel.underlying && d.day < sel.day).sort((a, b) => b.day.localeCompare(a.day))[0];  // the previous recorded day, shown to the left of the footprint
+    const pk = pd ? `${pd.day}|${$('#htf').value}|${hist.row}` : '';
+    if (pk !== hist.prevKey) {
+      hist.prevKey = pk; hist.prev = [];
+      if (pd) try { hist.prev = (await api(`/history/bars?security_id=${pd.security_id}&day=${pd.day}&tf=${$('#htf').value}&row=${hist.row}&u=${$('#hu').value}`)).bars; for (const b of hist.prev) b.day = pd.day; } catch { hist.prevKey = ''; }
+    }
     await loadChartNews(sel);
     const total = hist.signals.reduce((a, x) => a + x.r, 0);
     $('#hsig').innerHTML = hist.signals.length ? `${hist.signals.length} signals · total ${fmt(total)}R before costs` + signalRows(hist.signals) : 'No signal on this day.';
@@ -555,12 +562,13 @@ function drawHistory() {
   const dpr = devicePixelRatio || 1, W = cv.clientWidth, H = 300, ph = 220;
   cv.width = W * dpr; cv.height = H * dpr;
   const g = cv.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
-  const n0 = hist.bars.length, off = fpOff = Math.max(0, Math.min(fpOff, n0 - 3)), end = hist.end = n0 - off;
-  const fw = $('#hfp'), prof = volumeProfile(hist.bars.slice(0, end), hist.row);
+  const n0 = hist.bars.length, np = hist.prev.length, all = hist.prev.concat(hist.bars);  // footprint: yesterday's candles, then today's
+  const off = fpOff = Math.max(0, Math.min(fpOff, all.length - 3)), endAll = all.length - off, end = hist.end = Math.max(0, endAll - np);
+  const fw = $('#hfp'), prof = volumeProfile(endAll > np ? hist.bars.slice(0, end) : hist.prev.slice(0, endAll), hist.row);   // value area of the day being looked at
   const shown = fpCount(fw.clientWidth - (prof ? 90 : 0));
-  renderFootprint(fw, hist.bars.slice(0, end).slice(-shown), hist.row, null, prof, 'No data');
+  renderFootprint(fw, all.slice(0, endAll).slice(-shown), hist.row, null, prof, 'No data');
   const n = hist.bars.length;
-  $('#hvp').textContent = prof ? `Up to ${istTime(hist.bars[end - 1].t)} candle: ${profileText(prof)}${off ? ` · ${off} candles back, press Latest to follow live` : ''}` : '';
+  $('#hvp').textContent = prof ? `Up to ${istTime(all[endAll - 1].t)} candle: ${profileText(prof)}${off ? ` · ${off} candles back, press Latest to follow live` : ''}` : '';
   if (!n) return;
   const tg = hist.signals.filter(x => x.pt && hist.bars.findIndex(b => b.t === x.t) < hist.end).flatMap(x => [x.pt.t1, x.pt.t2]).filter(v => v != null);  // targets stay on the scale
   const hi = Math.max(...hist.bars.map(b => b.h), ...tg), lo = Math.min(...hist.bars.map(b => b.l), ...tg), maxV = Math.max(...hist.bars.map(b => b.volume));
