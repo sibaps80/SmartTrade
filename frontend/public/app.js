@@ -295,7 +295,7 @@ function drawProfile(g, p, step, yOf, right, width, lineFrom, maxY, lines = true
 }
 
 /* View of the footprint: how many candles are shown (0 = fit the width) and whether the price axis is stretched to include the whole value area */
-const FP_AXIS = 70;  // width of the price axis at the right of the footprint
+const FP_AXIS = 86;  // width of the price axis at the right of the footprint
 var fpOff = 0;  // candles hidden at the right end while looking back in time (0 = follow the latest candle)
 let fpView = JSON.parse(localStorage.fpView || '{"n":0,"full":false}');
 const fpCount = (bw, len = Infinity) => Math.min(len, fpView.n || Math.max(3, Math.floor(bw / 110)));
@@ -345,7 +345,7 @@ function wireFp(redraw) {
   });
 }
 /* 13,910 -> 13.9k, 1,250,000 -> 1.3M: used in the footprint when the full number does not fit the cell */
-const fmtShort = v => { const a = Math.abs(v); const t = (x, d) => x.toFixed(d).replace(/\.0$/, ''); return a >= 1e6 ? t(v / 1e6, 1) + 'M' : a >= 1000 ? t(v / 1000, a >= 1e5 ? 0 : 1) + 'k' : String(Math.round(v)); };
+const fmtShort = v => { const a = Math.abs(v); const t = (x, d) => x.toFixed(d).replace(/\.0$/, ''); return a >= 1e6 ? t(v / 1e6, 1) + 'M' : a >= 1000 ? t(v / 1000, a >= 1e5 ? 0 : 1) + 'K' : String(Math.round(v)); };
 function renderFootprint(cv, bars, step, pos, prof, emptyText) {
   const dpr = devicePixelRatio || 1, W = cv.clientWidth;
   const size = H => { cv.width = W * dpr; cv.height = H * dpr; cv.style.height = H + 'px'; const g = cv.getContext('2d'); g.scale(dpr, dpr); g.clearRect(0, 0, W, H); return g; };
@@ -361,12 +361,12 @@ function renderFootprint(cv, bars, step, pos, prof, emptyText) {
   const rows = top - bot + 1, rh = fpView.rh || (fpView.full ? Math.max(4, Math.min(16, 900 / rows)) : Math.min(44, 440 / rows)), cw = bw / n; cv.dataset.rh = rh;  // rows get thinner before the chart gets taller than ~900px
   const hdrMode = cw >= 96 ? 2 : cw >= 52 ? 1 : 0, HDR = [0, 50, 70][hdrMode];   // header above each candle: Volume / Delta / Cum Δ
   const H = (fpView.full || fpView.rh ? Math.max(540, rows * rh + 100) : 540) + HDR, g = size(H);
-  g.fillStyle = '#fff'; g.fillRect(0, 0, W, H);   // white background
+  g.fillStyle = '#000'; g.fillRect(0, 0, W, H);   // black, like the DEXT footprint
   const cdW = Math.max(6, Math.min(22, cw * 0.13)), pad = cw >= 64 ? 3 : 1, colW = (cw - cdW - 2 * pad - 4) / 2;   // sell column | candle | buy column
   const labels = rh >= 11 && colW >= 28;  // numbers only when they fit
   const rowOf = p => top - rowKey(p);
   const yOf = p => ((top + 1) * step - p) / step * rh;  // exact price position
-  const UP = '#2e9e6f', DOWN = '#e5484d', MUTED = '#667085', TEXT = '#1f2937', ZERO = '#b4bac4';
+  const UP = '#2e9e75', DOWN = '#e0555a', MUTED = '#a3a8b4', TEXT = '#f1f3f5', ZERO = '#6b7280';
   g.translate(0, HDR);  // from here y = 0 is the top of the price grid; the header uses negative y
   g.font = '11px ui-monospace,Menlo,monospace'; g.textBaseline = 'middle';
   // numbers in the cells: full when they fit, 13.9k when only the short form fits (zoom in for the exact figure), none when neither fits
@@ -377,7 +377,7 @@ function renderFootprint(cv, bars, step, pos, prof, emptyText) {
   const fitNum = (v, w) => { const t = fmt(v, 0); return g.measureText(t).width <= w ? t : fmtShort(v); };
   if (prof) {  // value area shaded, and the VAH / POC / VAL lines BEHIND the cells so they never strike through the numbers
     const y1 = Math.max(0, yOf(prof.vah)), y2 = Math.min(rows * rh, yOf(prof.val));
-    if (y2 > y1) { g.fillStyle = 'rgba(124,58,237,.04)'; g.fillRect(0, y1, W - ax, y2 - y1); }
+    if (y2 > y1) { g.fillStyle = 'rgba(167,139,250,.07)'; g.fillRect(0, y1, W - ax, y2 - y1); }
     for (const [, price, col] of valueLevels(prof, step)) {
       const y = yOf(price); if (y < 0 || y > rows * rh) continue;
       g.strokeStyle = col; g.lineWidth = 1.5; g.globalAlpha = 0.9; g.setLineDash([7, 4]); g.beginPath(); g.moveTo(0, y); g.lineTo(W - ax, y); g.stroke(); g.setLineDash([]); g.globalAlpha = 1; g.lineWidth = 1;
@@ -385,36 +385,38 @@ function renderFootprint(cv, bars, step, pos, prof, emptyText) {
   }
   vis.forEach((b, i) => {
     const x = i * cw, mid = x + cw / 2, lx = x + pad, rx = mid + cdW / 2 + 2, agg = {};
-    if (i && b.day && vis[i - 1].day && b.day !== vis[i - 1].day) { g.save(); g.strokeStyle = '#98a2b3'; g.setLineDash([4, 4]); g.beginPath(); g.moveTo(x, -HDR); g.lineTo(x, H - HDR); g.stroke(); g.restore(); g.fillStyle = MUTED; g.textAlign = 'left'; g.fillText(b.day, x + 4, 8); }
+    if (i && b.day && vis[i - 1].day && b.day !== vis[i - 1].day) { g.save(); g.strokeStyle = '#4b5563'; g.setLineDash([4, 4]); g.beginPath(); g.moveTo(x, -HDR); g.lineTo(x, H - HDR); g.stroke(); g.restore(); g.fillStyle = MUTED; g.textAlign = 'left'; g.fillText(b.day, x + 4, 8); }
     for (const [p, [sv, bv]] of Object.entries(b.levels)) { const r = rowOf(+p); (agg[r] ||= [0, 0]); agg[r][0] += sv; agg[r][1] += bv; }
     const maxv = Math.max(1, ...Object.values(agg).flat());
     const buyI = new Set(b.buy_imb.map(p => rowOf(p))), sellI = new Set(b.sell_imb.map(p => rowOf(p)));
     const pocR = b.poc != null ? rowOf(b.poc) : -1;
     for (const [r, [sv, bv]] of Object.entries(agg)) {
       const y = r * rh, h = rh - 2, poc = +r === pocR, bi = buyI.has(+r), si = sellI.has(+r);
-      g.fillStyle = poc ? '#fff1cc' : si ? DOWN : `rgba(229,72,77,${0.07 + 0.4 * sv / maxv})`; g.fillRect(lx, y + 1, colW, h);   // sell (bid) side, left
-      g.fillStyle = poc ? '#fff1cc' : bi ? UP : `rgba(46,158,111,${0.07 + 0.4 * bv / maxv})`; g.fillRect(rx, y + 1, colW, h);  // buy (ask) side, right
+      g.fillStyle = poc ? '#ece9f6' : si ? DOWN : `rgba(224,85,90,${0.10 + 0.32 * sv / maxv})`; g.fillRect(lx, y + 1, colW, h);   // sell (bid) side, left
+      g.fillStyle = poc ? '#ece9f6' : bi ? UP : `rgba(46,158,117,${0.10 + 0.32 * bv / maxv})`; g.fillRect(rx, y + 1, colW, h);  // buy (ask) side, right
       if (poc) {  // point of control: bright cells in an orange frame, with a marker
         g.strokeStyle = '#f59e0b'; g.lineWidth = 1.5; g.strokeRect(lx, y + 1, rx + colW - lx, h); g.lineWidth = 1;
         g.fillStyle = UP; g.beginPath(); g.moveTo(lx - 7, y + rh / 2 - 4); g.lineTo(lx - 1, y + rh / 2); g.lineTo(lx - 7, y + rh / 2 + 4); g.fill();
       }
       if (!num) continue;
-      g.textAlign = 'right'; g.fillStyle = poc ? '#111827' : si ? '#fff' : sv ? TEXT : ZERO; g.fillText(num(sv), lx + colW - 4, y + rh / 2);
-      g.textAlign = 'left'; g.fillStyle = poc ? '#111827' : bi ? '#fff' : bv ? TEXT : ZERO; g.fillText(num(bv), rx + 4, y + rh / 2);
+      g.textAlign = 'center'; g.fillStyle = poc ? '#111827' : si ? '#fff' : sv ? TEXT : ZERO; g.fillText(num(sv), lx + colW / 2, y + rh / 2);
+      g.fillStyle = poc ? '#111827' : bi ? '#fff' : bv ? TEXT : ZERO; g.fillText(num(bv), rx + colW / 2, y + rh / 2);
     }
+    const yT = rowOf(b.h) * rh + 1, yB = (rowOf(b.l) + 1) * rh - 1;   // dashed orange lines at the top and bottom of the candle's range
+    g.save(); g.strokeStyle = '#f5a524'; g.lineWidth = 1.5; g.setLineDash([4, 3]); g.beginPath(); g.moveTo(lx, yT); g.lineTo(rx + colW, yT); g.moveTo(lx, yB); g.lineTo(rx + colW, yB); g.stroke(); g.restore();
     const col = b.c >= b.o ? UP : DOWN;   // the candle between the two columns
     g.strokeStyle = col; g.lineWidth = 1.5; g.beginPath(); g.moveTo(mid, yOf(b.h)); g.lineTo(mid, yOf(b.l)); g.stroke(); g.lineWidth = 1;
     g.fillStyle = col; g.fillRect(mid - cdW / 2, Math.min(yOf(b.o), yOf(b.c)), cdW, Math.max(2, Math.abs(yOf(b.c) - yOf(b.o))));
     if (i % Math.ceil(44 / cw) === 0) { g.fillStyle = MUTED; g.textAlign = 'center'; g.fillText(istTime(b.t), mid, H - HDR - 8); }  // time axis
     if (hdrMode) {
-      const sg = v => v >= 0 ? UP : DOWN, lc = lx + colW / 2, rc = rx + colW / 2, y0 = -HDR;
+      const sg = v => v >= 0 ? UP : DOWN, lc = lx + colW / 2, rc = rx + colW / 2, y0 = rowOf(b.h) * rh - HDR;   // the header sits right above this candle's high
       g.textAlign = 'center';
       if (hdrMode === 2) {
         g.font = '11px ui-sans-serif,system-ui,sans-serif'; g.fillStyle = MUTED; g.fillText('Volume', lc, y0 + 10); g.fillText('Delta', rc, y0 + 10); g.fillText('Cum Δ', mid, y0 + 44);
-        g.font = 'bold 13px ui-monospace,Menlo,monospace'; const hw = Math.min(colW + cdW + 2, cw - colW - cdW - 2) - 6; /* two neighbouring header values must not touch */ g.fillStyle = '#111827'; g.fillText(fitNum(b.volume, hw), lc, y0 + 26);
+        g.font = 'bold 13px ui-monospace,Menlo,monospace'; const hw = Math.min(colW + cdW + 2, cw - colW - cdW - 2) - 6; /* two neighbouring header values must not touch */ g.fillStyle = '#fff'; g.fillText(fitNum(b.volume, hw), lc, y0 + 26);
         g.fillStyle = sg(b.delta); g.fillText(fitNum(b.delta, hw), rc, y0 + 26); g.fillStyle = sg(b.cvd); g.fillText(fitNum(b.cvd, cw - 8), mid, y0 + 60);
       } else {
-        g.font = '11px ui-monospace,Menlo,monospace'; g.fillStyle = MUTED; g.fillText('V ' + fitNum(b.volume, cw - 28), mid, y0 + 10);
+        g.font = '11px ui-monospace,Menlo,monospace'; g.fillStyle = '#e5e7eb'; g.fillText('V ' + fitNum(b.volume, cw - 28), mid, y0 + 10);
         g.fillStyle = sg(b.delta); g.fillText('Δ ' + fitNum(b.delta, cw - 20), mid, y0 + 26); g.fillStyle = sg(b.cvd); g.fillText('CVD ' + fitNum(b.cvd, cw - 44), mid, y0 + 42);
       }
       g.font = '11px ui-monospace,Menlo,monospace';
@@ -422,9 +424,9 @@ function renderFootprint(cv, bars, step, pos, prof, emptyText) {
   });
   if (prof) drawProfile(g, prof, step, yOf, W - ax - 2, pw - 6, 0, rows * rh, false);
   // price axis on the right: a label every few rows, plus the last price in a box
-  g.fillStyle = '#667085'; g.textAlign = 'left'; g.textBaseline = 'middle'; g.font = '11px ui-monospace,Menlo,monospace';
-  g.strokeStyle = '#eaecf0'; g.beginPath(); g.moveTo(W - ax, -HDR); g.lineTo(W - ax, rows * rh); g.stroke();
-  for (let r = 0; r <= rows; r += Math.max(1, Math.ceil(14 / rh))) g.fillText(fmt((top + 1 - r) * step, step < 1 ? 2 : step % 1 ? 1 : 0), W - ax + 5, r * rh);
+  g.fillStyle = '#c9ced6'; g.textAlign = 'left'; g.textBaseline = 'middle'; g.font = '11px ui-monospace,Menlo,monospace';
+  g.strokeStyle = '#2a2e36'; g.beginPath(); g.moveTo(W - ax, -HDR); g.lineTo(W - ax, rows * rh); g.stroke();
+  for (let r = 0; r <= rows; r += Math.max(1, Math.ceil(14 / rh))) g.fillText(((top + 1 - r) * step).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 }), W - ax + 5, r * rh);
   if (prof) for (const [label, price, col] of valueLevels(prof, step)) {  // name and price of each level in a coloured tag on the axis
     const y = yOf(price); if (y < 0 || y > rows * rh) continue;
     g.fillStyle = col; g.fillRect(W - ax + 1, y - 7, ax - 2, 14); g.fillStyle = '#fff'; g.font = '10px ui-monospace,Menlo,monospace'; g.fillText(`${label} ${fmt(price, step < 1 ? 2 : 0)}`, W - ax + 3, y);
@@ -432,7 +434,7 @@ function renderFootprint(cv, bars, step, pos, prof, emptyText) {
   g.font = '11px ui-monospace,Menlo,monospace';
   const lp = vis[vis.length - 1].c, ly = yOf(lp);
   g.fillStyle = '#2a5bd7'; g.fillRect(W - ax + 1, ly - 8, ax - 2, 16); g.fillStyle = '#fff'; g.fillText(fmt(lp, 2), W - ax + 4, ly);
-  g.fillStyle = '#667085'; g.textAlign = 'right'; g.textBaseline = 'middle'; g.font = '11px ui-monospace,Menlo,monospace';
+  g.fillStyle = '#c9ced6'; g.textAlign = 'right'; g.textBaseline = 'middle'; g.font = '11px ui-monospace,Menlo,monospace';
   if (pos) for (const [lbl, px, col] of [['SL', pos.sl, '#d93025'], ['TP', pos.tp, '#0f9d58'], ['ENTRY', pos.entry, '#2a5bd7']]) {
     const y = yOf(px); if (y < 0 || y > rows * rh) continue;
     g.strokeStyle = col; g.setLineDash([5, 4]); g.beginPath(); g.moveTo(0, y); g.lineTo(W - ax, y); g.stroke(); g.setLineDash([]); g.fillStyle = col; g.fillText(lbl, W - ax - 4, y - 6);
