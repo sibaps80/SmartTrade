@@ -40,7 +40,7 @@ def test_rules_are_measured_in_code_and_marked_pass_or_fail():
     p = advisor.build_prompt("NIFTY", SIG, strong_bars())
     assert p.count("PASS:") == 4 and "FAIL" not in p and "delta -40% of volume" in p and "1 imbalanced rows" in p
     weak = advisor.build_prompt("NIFTY", SIG, BARS)          # every candle only -20%: below the 25% rule
-    assert "FAIL: signal candle delta supports SELL" in weak
+    assert "FAIL: delta at least 25%" in weak
     assert advisor.rule_verdict(SIG, strong_bars()) == "confirm" and advisor.rule_verdict(SIG, BARS) == "reject"
 
 
@@ -71,8 +71,8 @@ def test_the_model_gets_the_instructions_and_the_measured_rules():
     seen = []
     ask('{"action":"HOLD","reasoning":"Rule 1 FAIL"}', BARS, seen=seen)
     request = seen[0][-1]
-    assert "strict orderflow trade checker" in request.instructions
-    assert "Rules:" in request.parts[0].content and "1. FAIL: signal candle delta" in request.parts[0].content
+    assert "already measured" in request.instructions
+    assert "Failed: 1" in request.parts[0].content and "1. FAIL: delta at least 25%" in request.parts[0].content
 
 
 def test_the_reason_is_written_from_the_rules_not_by_the_model():
@@ -91,7 +91,7 @@ def test_bad_answers_raise_so_no_opinion_is_recorded(content):
 
 def test_rules_are_numbered_in_the_prompt():
     p = advisor.build_prompt("NIFTY", SIG, BARS)
-    assert "1. FAIL: signal candle delta" in p and "\n4. PASS: previous candle" in p
+    assert "1. FAIL: delta at least 25%" in p and "\n4. PASS: previous candle" in p
 
 
 def test_divergence_signal_has_its_own_rules():
@@ -99,7 +99,7 @@ def test_divergence_signal_has_its_own_rules():
            "vah": 105, "depth": None, "divergence": {"extreme": 108, "cvd": 600, "prev_extreme": 106.5, "prev_cvd": 1000}}
     bars = [{"t": 0, "o": 107, "h": 107, "l": 105.5, "c": 106, "volume": 195, "delta": -85, "cvd": 515, "buy_imb": [], "sell_imb": []}]
     p = advisor.build_prompt("NIFTY", sig, bars)
-    assert "1. PASS: price made a new high" in p and "2. PASS: CVD did not follow: it is lower" in p and "CVD 600 vs 1,000" in p
+    assert "1. PASS: new extreme" in p and "2. PASS: CVD divergence" in p and "CVD 600 vs 1,000" in p
     assert advisor.rule_verdict(sig, bars) == "confirm"
     assert advisor.rule_verdict(dict(sig, divergence=dict(sig["divergence"], cvd=1200)), bars) == "reject"
 
@@ -109,6 +109,32 @@ def test_trapped_traders_signal_has_its_own_rules():
            "vah": 103, "depth": None, "trap": {"level": 106, "extreme": 108, "delta_pct": 79, "share_pct": 75}}
     bars = [{"t": 0, "o": 107, "h": 107, "l": 105, "c": 105.8, "volume": 460, "delta": -320, "cvd": 0, "buy_imb": [], "sell_imb": []}]
     p = advisor.build_prompt("NIFTY", sig, bars)
-    assert "1. PASS: the trap candle closed beyond the range on aggressive buyers" in p and "79%, 75% of its volume traded beyond 106" in p
+    assert "1. PASS: aggressive breakout" in p and "79%, 75% of its volume traded beyond 106" in p
     assert advisor.rule_verdict(sig, bars) == "confirm"
     assert advisor.rule_verdict(dict(sig, entry=106.5), bars) == "reject"        # not back inside the range
+
+
+def cont_bars(side):
+    """Seven earlier quiet candles, then a signal candle that closes beyond value at a new extreme with aggressive delta."""
+    bars = [{"t": 1_700_000_000 + 300 * i, "o": 100, "h": 102, "l": 98, "c": 100, "volume": 1000, "delta": 0, "cvd": 0, "buy_imb": [], "sell_imb": []}
+            for i in range(7)]
+    bars.append({"t": 1_700_000_000 + 300 * 7, "o": 100, "h": 101, "l": 90, "c": 91, "volume": 2000, "delta": -800, "cvd": -800, "buy_imb": [], "sell_imb": []})
+    if side > 0:
+        for b in bars[-1:]:
+            b.update(o=100, h=110, l=99, c=109, delta=800, cvd=800)
+    return bars
+
+
+def test_continuation_has_its_own_rules():
+    sell = {"t": 0, "side": -1, "setup": "continuation: new low outside value", "entry": 91.0, "stop": 103.0, "target": 67.0, "val": 97.0, "poc": 100.0, "vah": 103.0, "depth": None}
+    p = advisor.build_prompt("NIFTY", sell, cont_bars(-1))
+    assert p.count("PASS:") == 5 and "FAIL" not in p and advisor.rule_verdict(sell, cont_bars(-1)) == "confirm"
+    buy = dict(sell, side=1, setup="continuation: new high outside value", entry=109.0, stop=96.0, target=135.0, val=97.0, vah=103.0)
+    assert advisor.rule_verdict(buy, cont_bars(1)) == "confirm"
+    assert advisor.rule_verdict(buy, cont_bars(-1)) == "reject"          # a BUY on a falling candle fails
+    weak = cont_bars(-1)
+    weak[-1].update(delta=-50, cvd=100, volume=500, c=99.0)
+    sell_weak = dict(sell, entry=99.0)
+    p = advisor.build_prompt("NIFTY", sell_weak, weak)
+    assert p.count("FAIL:") == 5 and advisor.rule_verdict(sell_weak, weak) == "reject"
+    assert advisor.rule_verdict(sell, cont_bars(-1)[-3:]) == "reject"    # too few candles to judge a 6-candle extreme

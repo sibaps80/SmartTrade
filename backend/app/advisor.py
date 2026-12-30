@@ -17,6 +17,8 @@ from pydantic_ai import Agent, NativeOutput  # noqa: E402
 from pydantic_ai.models.openai import OpenAIChatModel  # noqa: E402
 from pydantic_ai.providers.openai import OpenAIProvider  # noqa: E402
 
+from .orderflow.auction import CONT_DELTA, CONT_LOOKBACK, CONT_VOLUME  # noqa: E402
+
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://ollama:11434")  # PydanticAI talks to Ollama's OpenAI-compatible /v1 endpoint
 MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2:3b")
 ENABLED = os.environ.get("ADVISOR", "on").lower() != "off"
@@ -27,14 +29,9 @@ class TradeDecision(BaseModel):
     reasoning: str
 
 
-SYSTEM = """You are a strict orderflow trade checker for NSE index futures and crude oil futures.
-A rule-based strategy proposed a trade. Below it, every rule has already been measured and marked PASS or FAIL.
-Do not recalculate anything and do not use outside knowledge.
-
-DECISION:
-- If every rule line is PASS, answer the proposed side (BUY or SELL).
-- If any rule line is FAIL, answer HOLD.
-Reasoning: one short sentence, at most 15 words, with the key numbers. Refer to a rule as the word Rule and its number. If a rule failed, start with that rule. Use only numbers that appear below."""
+SYSTEM = """You check an orderflow trade proposal. Every rule is already measured and marked PASS or FAIL: do not recalculate.
+Answer the proposed side (BUY or SELL) if "Failed: 0", otherwise HOLD.
+Reasoning: at most 12 words, naming the failed rule number, or "all rules pass"."""
 
 
 def _hm(t: float) -> str:
@@ -78,6 +75,25 @@ def rule_checks(sig: dict, bars: list[dict]) -> list[tuple[str, str, bool, str]]
             ("delta supports", f"signal candle delta supports {word}", delta_pct * side > 0, f"delta {delta_pct:+.0f}% of volume"),
             ("reward vs stop", *rr),
         ]
+    if sig["setup"].startswith("continuation"):  # the same tests the strategy applied, re-measured on the candles
+        n, prior = CONT_LOOKBACK, bars[:-1]
+        last = prior[-n:]
+        kind = "low" if side < 0 else "high"
+        ext = min(x["l"] for x in last) if side < 0 else max(x["h"] for x in last)
+        med = sorted(x["volume"] for x in prior)[len(prior) // 2] if prior else 0
+        cvd_move = b["cvd"] - prior[-n]["cvd"] if len(prior) >= n else 0
+        out_val = sig["entry"] < sig["val"] if side < 0 else sig["entry"] > sig["vah"]
+        return [
+            ("outside value", f"the candle closed {'below' if side < 0 else 'above'} the value area", out_val and bool(prior),
+             f"close {sig['entry']:g}, value {sig['val']:g}-{sig['vah']:g}"),
+            ("new extreme", f"the close is a new {kind} beyond the last {n} candles", len(prior) >= n and (sig["entry"] < ext if side < 0 else sig["entry"] > ext),
+             f"close {sig['entry']:g} vs {kind} {ext:g}" if len(prior) >= n else f"only {len(prior)} earlier candles"),
+            ("delta supports", f"signal candle delta supports {word} and is at least {CONT_DELTA * 100:.0f}% of its volume", delta_pct * side >= CONT_DELTA * 100,
+             f"delta {delta_pct:+.0f}% of volume"),
+            ("CVD trend", f"CVD over the last {n} candles moves in the {word} direction", cvd_move * side > 0, f"CVD change {cvd_move:+,.0f}"),
+            ("volume", f"candle volume is at least {CONT_VOLUME:g} of the median candle", med > 0 and b["volume"] >= CONT_VOLUME * med,
+             f"volume {b['volume']:,.0f} vs median {med:,.0f}"),
+        ]
     inside = sig["val"] <= sig["entry"] <= sig["vah"]
     return [  # absorption / exhaustion at a value edge: delta against the trade is expected
         ("back inside value", "candle closed back inside the value area", inside, f"close {sig['entry']:g}, value {sig['val']:g}-{sig['vah']:g}"),
@@ -88,9 +104,10 @@ def rule_checks(sig: dict, bars: list[dict]) -> list[tuple[str, str, bool, str]]
 
 def build_prompt(underlying: str, sig: dict, bars: list[dict]) -> str:
     word = "BUY" if sig["side"] > 0 else "SELL"
-    lines = [f"{i}. {'PASS' if ok else 'FAIL'}: {rule} ({detail})" for i, (_, rule, ok, detail) in enumerate(rule_checks(sig, bars), 1)]
-    return (f"Market: {underlying}\nProposed: {word} ({sig['setup']}) at {sig['entry']:g}, stop {sig['stop']:g}, target {sig['target']:g}\n"
-            "Rules:\n" + "\n".join(lines))
+    checks = rule_checks(sig, bars)
+    lines = [f"{i}. {'PASS' if ok else 'FAIL'}: {short} ({detail})" for i, (short, _, ok, detail) in enumerate(checks, 1)]
+    return (f"{underlying}: {word} ({sig['setup']}) entry {sig['entry']:g}, stop {sig['stop']:g}, target {sig['target']:g}\n"
+            + "\n".join(lines) + f"\nFailed: {sum(not c[2] for c in checks)}")
 
 
 def rule_verdict(sig: dict, bars: list[dict]) -> str:

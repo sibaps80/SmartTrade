@@ -11,7 +11,7 @@ from fastapi.responses import RedirectResponse
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
-from . import advisor, config, db, instruments, optrade
+from . import advisor, config, db, instruments, optrade, tokenstore
 from .backtest import data as btdata
 from .backtest.engine import run_grid
 from .backtest.strategies import STRATEGIES, COMMON
@@ -38,6 +38,7 @@ async def _startup():
     app.state.scan = asyncio.create_task(scan_loop())
     app.state.news = asyncio.create_task(news_collector.loop())
     options.load(await db.opt_load(time.time() - 2 * 86400))
+    app.state.restore = asyncio.create_task(restore_login())
     app.state.options = asyncio.create_task(options_loop())
     if advisor.ENABLED:
         app.state.advisor = asyncio.create_task(advisor_loop())
@@ -87,6 +88,7 @@ async def login_dhan(b: DhanLogin, resp: Response):
     except Exception as e:  # noqa: BLE001
         raise HTTPException(401, f"Dhan rejected the token: {e}")
     new_session(resp, {"dhan": {"client_id": b.client_id, "token": b.access_token}, "kite": None, "demo": False})
+    tokenstore.save(b.client_id, b.access_token)
     recorder.start(b.client_id, b.access_token)
     chain.start(b.client_id, b.access_token)
     refresh_feed({"client_id": b.client_id, "token": b.access_token})
@@ -147,10 +149,37 @@ async def dhan_callback(tokenId: str, dhan_state: str | None = Cookie(default=No
     resp = RedirectResponse("/#/dashboard")
     resp.delete_cookie("dhan_state")
     new_session(resp, {"dhan": {"client_id": got or entry["client_id"], "token": d["accessToken"]}, "kite": None, "demo": False})
+    tokenstore.save(got or entry["client_id"], d["accessToken"])
     recorder.start(got or entry["client_id"], d["accessToken"])
     chain.start(got or entry["client_id"], d["accessToken"])
     refresh_feed({"client_id": got or entry["client_id"], "token": d["accessToken"]})
     return resp
+
+
+async def restore_login():
+    """After a restart: use the saved Dhan login if Dhan still accepts it, so recording resumes without anyone logging in."""
+    d = tokenstore.load()
+    for attempt in range(6):
+        if not d:
+            return
+        try:
+            await dhan_api.profile(d["token"])
+            break
+        except httpx.HTTPStatusError as e:
+            if e.response.status_code in (400, 401, 403):   # expired or revoked: the next login replaces it
+                tokenstore.clear()
+                print("saved Dhan login has expired: log in to resume recording", flush=True)
+                return
+        except Exception:  # noqa: BLE001  network trouble: try again shortly
+            pass
+        await asyncio.sleep(10)
+    else:
+        return
+    SESSIONS[secrets.token_urlsafe(24)] = {"dhan": {"client_id": d["client_id"], "token": d["token"]}, "kite": None, "demo": False}   # nobody holds this key: only the background tasks use it
+    recorder.start(d["client_id"], d["token"])
+    chain.start(d["client_id"], d["token"])
+    refresh_feed({"client_id": d["client_id"], "token": d["token"]})
+    print("restored the saved Dhan login: recording resumed", flush=True)
 
 
 DEMO = os.environ.get("DEMO_LOGIN", "off").lower() == "on"   # demo login needs no password: only for local development
@@ -171,7 +200,11 @@ async def login_demo(resp: Response):
 
 @app.post("/api/auth/logout")
 async def logout(resp: Response, sid: str | None = Cookie(default=None)):
-    SESSIONS.pop(sid, None)
+    gone = SESSIONS.pop(sid, None)
+    if gone and gone["dhan"]:   # logging out also forgets the saved login (and any restored session on the same token): nothing keeps trading rights without you
+        tokenstore.clear()
+        for k in [k for k, v in SESSIONS.items() if v["dhan"] and v["dhan"]["token"] == gone["dhan"]["token"]]:
+            SESSIONS.pop(k)
     resp.delete_cookie("sid")
     return {"ok": True}
 
