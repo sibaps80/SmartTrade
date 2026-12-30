@@ -414,7 +414,7 @@ async def scan_signals():
                 x["ai"] = checks[x["t"]]
             elif advisor.ENABLED and (d["security_id"], x["t"]) not in _queued:  # new signal: ask the local model once
                 _queued.add((d["security_id"], x["t"]))
-                ADVICE_Q.put_nowait((u, d["security_id"], x, [b for b in h["bars"] if b["t"] <= x["t"]][-5:]))
+                ADVICE_Q.put_nowait((u, d["security_id"], x, [b for b in h["bars"] if b["t"] <= x["t"]][-40:]))  # the continuation rules look back 6 candles and a median
         SIGNALS[u] = {"security_id": d["security_id"], "symbol": d["symbol"], "row": row, "signals": sigs}
         for x in sigs:
             for k, w in enumerate(x.get("warn", [])):
