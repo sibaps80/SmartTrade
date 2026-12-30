@@ -73,3 +73,50 @@ async def consume_consent(app_id: str, app_secret: str, token_id: str) -> dict:
         print(f"Dhan consume failed: HTTP {r.status_code}, detail={detail!r}, keys={list(body)[:8] if isinstance(body, dict) else type(body)}", flush=True)
         raise RuntimeError(f"Dhan did not complete the login ({detail or 'HTTP %s' % r.status_code}). Start again; each login link works once.")
     return body  # dhanClientId, accessToken, expiryTime, ...
+
+
+# ---------------- option trades: prices and orders ----------------
+async def ltp(client_id: str, token: str, pairs) -> dict:
+    """{(segment, security_id): last price} for a set of (segment, security_id). Dhan allows about one quote request a second."""
+    body: dict = {}
+    for seg, sid in pairs:
+        body.setdefault(seg, []).append(int(sid))
+    async with httpx.AsyncClient(timeout=15) as c:
+        r = await c.post(f"{BASE}/marketfeed/ltp", headers={**headers(token), "client-id": client_id}, json=body)
+    if r.status_code >= 300:
+        raise RuntimeError(f"quote {r.status_code} {r.text[:100]}")
+    out = {}
+    for seg, items in (r.json().get("data") or {}).items():
+        for sid, q in items.items():
+            if q.get("last_price"):
+                out[(seg, str(sid))] = float(q["last_price"])
+    return out
+
+
+async def place(client_id: str, token: str, seg: str, sid: str, side: str, qty: int, otype: str, price: float = 0.0, trigger: float = 0.0, tag: str = "") -> str:
+    """One INTRADAY order; otype LIMIT | MARKET | STOP_LOSS_MARKET. Returns the order id."""
+    body = {"dhanClientId": client_id, "correlationId": tag[:25], "transactionType": side, "exchangeSegment": seg, "productType": "INTRADAY",
+            "orderType": otype, "validity": "DAY", "securityId": str(sid), "quantity": int(qty), "price": price if otype == "LIMIT" else 0,
+            "triggerPrice": trigger if otype.startswith("STOP") else 0}
+    async with httpx.AsyncClient(timeout=15) as c:
+        r = await c.post(f"{BASE}/orders", headers=headers(token), json=body)
+    if r.status_code >= 300:
+        raise RuntimeError(f"order rejected: {r.status_code} {r.text[:150]}")
+    return str(r.json()["orderId"])
+
+
+async def order_status(client_id: str, token: str, order_id: str) -> dict:
+    async with httpx.AsyncClient(timeout=15) as c:
+        r = await c.get(f"{BASE}/orders/{order_id}", headers=headers(token))
+    if r.status_code >= 300:
+        raise RuntimeError(f"order status {r.status_code} {r.text[:100]}")
+    d = r.json()
+    d = d[0] if isinstance(d, list) and d else d
+    return {"status": str(d.get("orderStatus", "")).upper(), "avg": float(d.get("averageTradedPrice") or 0), "qty": int(d.get("filledQty") or d.get("tradedQuantity") or 0)}
+
+
+async def cancel(client_id: str, token: str, order_id: str):
+    async with httpx.AsyncClient(timeout=15) as c:
+        r = await c.delete(f"{BASE}/orders/{order_id}", headers=headers(token))
+    if r.status_code >= 300:
+        raise RuntimeError(f"cancel {r.status_code} {r.text[:100]}")

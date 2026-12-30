@@ -39,6 +39,8 @@ DDL = [
     """CREATE TABLE IF NOT EXISTS news_feeds (
         feed_id VARCHAR(40) PRIMARY KEY, name VARCHAR(80), url VARCHAR(500), last_checked DOUBLE, last_success DOUBLE, status VARCHAR(12),
         error VARCHAR(255), etag VARCHAR(255), last_modified VARCHAR(80), items INT DEFAULT 0, new_total INT DEFAULT 0, fails INT DEFAULT 0)""",
+    """CREATE TABLE IF NOT EXISTS opt_trades (
+        u VARCHAR(16) NOT NULL, t DOUBLE NOT NULL, state VARCHAR(12) NOT NULL, doc JSON NOT NULL, PRIMARY KEY (u, t))""",
     "ALTER TABLE signal_checks ADD COLUMN IF NOT EXISTS rule VARCHAR(8)",
     "ALTER TABLE signal_checks ADD COLUMN IF NOT EXISTS note VARCHAR(255)",
 ]
@@ -214,3 +216,22 @@ async def news_purge(before: float):
     if _pool:
         async with _pool.acquire() as c, c.cursor() as cur:
             await cur.execute("DELETE FROM news_articles WHERE published_at<%s", (before,))
+
+
+# ---------------- option trades ----------------
+async def opt_save(tr: dict):
+    if not _pool:
+        return
+    import json
+    async with _pool.acquire() as c, c.cursor() as cur:
+        await cur.execute("INSERT INTO opt_trades (u,t,state,doc) VALUES (%s,%s,%s,%s) ON DUPLICATE KEY UPDATE state=VALUES(state), doc=VALUES(doc)",
+                          (tr["u"], tr["t"], tr["state"], json.dumps(tr)))
+
+
+async def opt_load(since: float) -> list[dict]:
+    if not _pool:
+        return []
+    import json
+    async with _pool.acquire() as c, c.cursor() as cur:
+        await cur.execute("SELECT doc FROM opt_trades WHERE t>=%s ORDER BY t", (since,))
+        return [json.loads(d) for (d,) in await cur.fetchall()]

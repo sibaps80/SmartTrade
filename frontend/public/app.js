@@ -162,7 +162,14 @@ async function settingsView() {
     <div class="row" style="margin-top:12px"><button class="btn sm" id="save">Save</button><button class="btn sm sec" id="kite">Connect Kite</button></div>
     <div id="kitebox"></div><div class="err" id="serr"></div></div>
   <div class="card"><h3>Signals &amp; orders</h3><div class="log mono" id="log"></div></div>
-  </div>`;
+  </div>
+  <div class="card" style="margin-top:16px" id="optcard"><h3>Option trades on signals</h3>
+    <div class="hint">When an alert signal appears, buy the at-the-money option (BUY signal → call, SELL signal → put) with a limit order a few rupees under its last price. When the index trade ends (target, stop, trail or time exit) the option is sold, or the unfilled order is cancelled. Once the option is in profit by the amount below, its stop moves to the buy price. Each market is off, paper (simulated at the option's market price) or LIVE (real orders with real money).</div>
+    <table style="max-width:560px"><tr><th style="text-align:left">Market</th><th>Mode</th><th>Lots</th></tr>${['NIFTY', 'BANKNIFTY', 'SENSEX', 'CRUDEOIL'].map(u => { const m = s.options.markets[u] || { mode: 'off', lots: 1 }; return `<tr><td style="text-align:left"><b>${u}</b></td><td><select data-om="${u}">${[['off', 'Off'], ['paper', 'Paper'], ['live', 'LIVE orders']].map(([v, l]) => `<option value="${v}" ${m.mode === v ? 'selected' : ''}>${l}</option>`).join('')}</select></td><td><input data-ol="${u}" type="number" min="1" max="${s.options.max_lots}" value="${m.lots}" style="width:70px"></td></tr>`; }).join('')}</table>
+    <div class="row"><div><label>Limit order below last price (₹)</label><input id="ooff" type="number" min="0" step="0.5" value="${s.options.offset}"></div>
+    <div><label>Move stop to cost at profit of (₹)</label><input id="olock" type="number" min="1" step="100" value="${s.options.lock_profit}"></div></div>
+    <div class="row" style="margin-top:12px"><button class="btn sm" id="osave">Save option settings</button></div><div class="err" id="oerr"></div></div>`;
+  $('#osave').onclick = saveOptions;
   $('#u').value = s.underlying;
   loadInstruments();
   $('#u').onchange = () => { s.underlying = $('#u').value; $('#row').value = { NIFTY: 10, BANKNIFTY: 10, CRUDEOIL: 2 }[s.underlying]; loadInstruments(); };
@@ -176,6 +183,17 @@ async function settingsView() {
   if (st.bars) { state.bars = st.bars; state.log = st.log || []; }
   renderStatus({ ticks: 0, ...st });
   connectWs(); renderLog();
+}
+
+async function saveOptions() {
+  const body = { offset: +$('#ooff').value, lock_profit: +$('#olock').value, markets: {} };
+  document.querySelectorAll('[data-om]').forEach(el => { body.markets[el.dataset.om] = { mode: el.value, lots: +document.querySelector(`[data-ol="${el.dataset.om}"]`).value }; });
+  const live = Object.entries(body.markets).filter(([u, m]) => m.mode === 'live' && state.settings.options.markets[u].mode !== 'live').map(([u]) => u);
+  if (live.length) {
+    if (prompt(`This enables REAL option orders with real money for ${live.join(', ')}. Type LIVE to confirm.`) !== 'LIVE') return;
+    body.confirm_live = 'LIVE';
+  }
+  try { state.settings.options = await api('/options/settings', 'PUT', body); $('#oerr').textContent = ''; $('#oerr').className = 'hint'; $('#oerr').textContent = 'Saved.'; } catch (e) { $('#oerr').className = 'err'; $('#oerr').textContent = e.message; }
 }
 
 async function verifyData() {
@@ -467,6 +485,7 @@ async function historyView() {
   <div class="card" style="margin-bottom:16px"><h3>Price (OHLC), volume and volume profile · click a candle to move the footprint there · <span style="color:#9c27b0">⚡</span> click for news</h3><canvas id="hc" height="300"></canvas><div class="hint mono" id="hinfo"></div></div>
   <div class="card" style="margin-bottom:16px"><h3>Auction strategy signals for this day</h3><div class="hint" id="hsig"></div>
     <h3 style="margin-top:16px">Alerts · all markets, checked in the background (no orders placed)</h3><div id="sig" class="hint" style="overflow:auto;max-height:240px">No signal yet today.</div></div>
+  <div class="card" style="margin-bottom:16px"><h3>Option trades on signals</h3><div id="opt" class="hint" style="overflow:auto;max-height:300px">None yet. Switch a market on in Settings.</div></div>
   <div class="card"><h3>Recorder</h3><div id="rec" class="hint">…</div></div>`;
   wireFp(drawHistory);
   const fillDays = () => {
@@ -496,7 +515,7 @@ async function historyView() {
       r.instruments.map(i => `<div>${esc(i.symbol)}: ${fmt(i.ticks, 0)} trades since restart${i.last ? ' · last ' + istTime(i.last) : ''}</div>`).join('') +
       r.chain.underlyings.map(i => `<div>${i.underlying} option chain${i.expiry ? ' (' + i.expiry + ')' : ''}: ${i.snapshots} snapshots since restart${i.last ? ' · last ' + istTime(i.last) : ' · records 09:15–15:30'}</div>`).join('') +
       (r.chain.detail ? `<div class="sell">option chain: ${esc(r.chain.detail)}</div>` : '');
-    hist.days = await api('/history/days'); fillDays(); loadHistory();
+    hist.days = await api('/history/days'); fillDays(); loadHistory(); loadOptionTrades().catch(() => {});
   } catch (e) { $('#herr').textContent = e.message; }
 }
 
@@ -551,6 +570,17 @@ async function loadHistory(quiet) {  // quiet = live refresh: keep what is on sc
     drawHistory();
   } catch (e) { if (!quiet) $('#herr').textContent = e.message; }
 }
+async function loadOptionTrades() {
+  const el = $('#opt'); if (!el) return;
+  const r = await api('/options/trades?days=2');
+  const warn = r.unmanaged_live.length ? `<div class="err">Not logged in to Dhan: live option trades are NOT being managed (${r.unmanaged_live.map(esc).join(', ')}). Log in again or close them in Dhan.</div>` : '';
+  const bad = r.trades.filter(t => t.state === 'exit_failed' || t.state === 'rejected').length ? '<div class="err">A live order failed: check the Dhan order book and close any open option by hand.</div>' : '';
+  const hhmm = ts => new Date(ts * 1000).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' });
+  el.innerHTML = warn + bad + (r.trades.length ? `<table><tr><th>Time</th><th>Market</th><th>Mode</th><th>Option</th><th>Limit</th><th>Bought</th><th>Last</th><th>Stop</th><th>Sold</th><th>P&amp;L ₹</th><th>State</th></tr>${r.trades.map(t => {
+    const open = t.state === 'filled' || t.state === 'exiting', pnl = t.pnl ?? (open && t.last ? Math.round((t.last - t.fill) * t.qty * t.mult) : null);
+    return `<tr title="${esc(t.log.map(l => hhmm(l[0]) + ' ' + l[1]).join('\n'))}"><td>${hhmm(t.t)}</td><td>${t.u}</td><td class="${t.mode === 'live' ? 'sell' : ''}">${t.mode}</td><td>${esc(t.symbol)} ×${t.qty}</td><td>${fmt(t.limit)}</td><td>${t.fill != null ? fmt(t.fill) : ''}</td><td>${open || t.state === 'pending' ? fmt(t.last) : ''}</td><td>${t.locked ? fmt(t.sl) + ' <span class="hint">cost</span>' : ''}</td><td>${t.exit != null ? fmt(t.exit) : ''}</td><td class="${pnl >= 0 ? 'buy' : 'sell'}">${pnl != null ? fmt(pnl, 0) : ''}</td><td>${esc(t.state)}${t.exit_reason ? ' · ' + esc(t.exit_reason) : ''}${t.note ? `<br><span class="hint">${esc(t.note)}</span>` : ''}</td></tr>`;
+  }).join('')}</table>` : 'None yet. Switch a market on in Settings.');
+}
 const istDay = () => new Date(Date.now() + 19800000).toISOString().slice(0, 10);
 let liveN = 0;
 setInterval(async () => {  // live: re-read today's recorded bars, the all-market alerts and (every minute) the list of days
@@ -558,6 +588,7 @@ setInterval(async () => {  // live: re-read today's recorded bars, the all-marke
   try {
     if (++liveN % 12 === 0) { hist.days = await api('/history/days'); hist.fillDays(); }
     if ($('#hd').value === istDay()) await loadHistory(true);
+    await loadOptionTrades();
     const sigs = await api('/signals');
     const all = Object.entries(sigs).flatMap(([u, v]) => v.signals.map(x => ({ ...x, u }))).sort((a, b) => a.t - b.t).slice(-15);
     if ($('#sig') && all.length) $('#sig').innerHTML = signalRows(all);

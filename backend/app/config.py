@@ -1,7 +1,9 @@
 import json
 import os
 from dataclasses import dataclass, asdict, field
+import copy
 from .orderflow.signals import OFConfig
+from .optrade import DEFAULT_OPTIONS
 
 DATA_DIR = os.environ.get("DATA_DIR", "/data")
 SETTINGS_FILE = os.path.join(DATA_DIR, "settings.json")
@@ -29,6 +31,7 @@ class Settings:
     squareoff_at: str = "15:15"
     inst: dict = field(default_factory=lambda: {"dhan_security_id": "", "dhan_segment": "NSE_FNO", "kite_symbol": "", "kite_exchange": "NFO"})
     of: dict = field(default_factory=lambda: asdict(OFConfig()))
+    options: dict = field(default_factory=lambda: copy.deepcopy(DEFAULT_OPTIONS))   # option trades on signals, per market: off | paper | live
 
 
 def load() -> Settings:

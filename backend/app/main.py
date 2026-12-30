@@ -11,7 +11,7 @@ from fastapi.responses import RedirectResponse
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
-from . import advisor, config, db, instruments
+from . import advisor, config, db, instruments, optrade
 from .backtest import data as btdata
 from .backtest.engine import run_grid
 from .backtest.strategies import STRATEGIES, COMMON
@@ -37,6 +37,8 @@ async def _startup():
     app.state.auto = asyncio.create_task(auto_start_loop())
     app.state.scan = asyncio.create_task(scan_loop())
     app.state.news = asyncio.create_task(news_collector.loop())
+    options.load(await db.opt_load(time.time() - 2 * 86400))
+    app.state.options = asyncio.create_task(options_loop())
     if advisor.ENABLED:
         app.state.advisor = asyncio.create_task(advisor_loop())
 
@@ -46,6 +48,7 @@ clients: set[WebSocket] = set()
 engine: Engine | None = None
 feed_task: asyncio.Task | None = None
 recorder = Recorder()
+options = optrade.OptionTrader(db.opt_save)
 chain = ChainRecorder()
 engine_day: str | None = None    # IST day the engine was started
 stopped_day: str | None = None   # IST day the user pressed Stop: no auto-start again that day
@@ -216,6 +219,7 @@ async def put_settings(body: dict, s: dict = Depends(session)):
     if body.get("paper") is False and body.get("confirm_live") != "LIVE":
         raise HTTPException(400, 'disabling paper trading requires confirm_live="LIVE"')
     body.pop("confirm_live", None)
+    body.pop("options", None)   # option trading has its own endpoint (and its own LIVE confirmation)
     if "row_size" in body and not (isinstance(body["row_size"], (int, float)) and body["row_size"] > 0):
         raise HTTPException(400, "row_size must be a positive number")
     for k, v in body.items():
@@ -396,6 +400,39 @@ async def scan_loop():
         except Exception as e:  # noqa: BLE001
             print("signal scan:", type(e).__name__, e, flush=True)
         await asyncio.sleep(30)
+
+
+# ---- option trades on signals ----
+async def options_loop():
+    while True:
+        try:
+            d = next((x["dhan"] for x in reversed(list(SESSIONS.values())) if x["dhan"]), None)   # latest Dhan login: prices and orders
+            await options.step(settings.options, SIGNALS, optrade.DhanIO(d["client_id"], d["token"]) if d else None, time.time(), settings.timeframe_sec)
+        except Exception as e:  # noqa: BLE001
+            print("option trades:", type(e).__name__, e, flush=True)
+        await asyncio.sleep(5)
+
+
+@app.put("/api/options/settings")
+async def put_option_settings(body: dict, s: dict = Depends(session)):
+    try:
+        new = optrade.validate(body, settings.options)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    live = optrade.newly_live(settings.options, new)
+    if live and body.get("confirm_live") != "LIVE":
+        raise HTTPException(400, f'real option orders for {", ".join(live)} need confirm_live="LIVE"')
+    settings.options = new
+    config.save(settings)
+    return new
+
+
+@app.get("/api/options/trades")
+async def option_trades(days: int = 2, s: dict = Depends(session)):
+    since = time.time() - days * 86400
+    rows = sorted((t for t in options.trades.values() if t["t"] >= since), key=lambda t: t["t"], reverse=True)
+    managed = any(x["dhan"] for x in SESSIONS.values())
+    return {"trades": rows, "managed": managed, "unmanaged_live": [] if managed else [t["symbol"] for t in options.unmanaged()], "errors": options.errors}
 
 
 # ---- news (phase 1-2: feeds, tags, event groups, priority score; no model yet) ----

@@ -14,7 +14,7 @@ URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
 CACHE = os.path.join(os.environ.get("DATA_DIR", "/data"), "dhan_scrip_master.csv")
 TTL = 24 * 3600
 COLS = ["SEM_EXM_EXCH_ID", "SEM_SEGMENT", "SEM_SMST_SECURITY_ID", "SEM_INSTRUMENT_NAME", "SEM_TRADING_SYMBOL",
-        "SEM_LOT_UNITS", "SEM_EXPIRY_DATE", "SEM_TICK_SIZE"]
+        "SEM_LOT_UNITS", "SEM_EXPIRY_DATE", "SEM_TICK_SIZE", "SEM_STRIKE_PRICE", "SEM_OPTION_TYPE"]
 
 _df: pd.DataFrame | None = None
 _loaded = 0.0
@@ -114,3 +114,24 @@ async def search(q: str, kind: str = "equity", limit: int = 20) -> list[dict]:
     rows = rows.assign(_u=rows.sym.str.split("-").str[0]).sort_values("exp")
     rows = rows.groupby("_u", sort=True).apply(lambda g: _near_month(g, False, 1), include_groups=False).reset_index(level=0, drop=True)
     return [_row(r, "NSE_FNO", "FUTSTK") for _, r in rows.head(limit).iterrows()]
+
+
+OPTIONS = {"NIFTY": ("NSE", "OPTIDX"), "BANKNIFTY": ("NSE", "OPTIDX"), "SENSEX": ("BSE", "OPTIDX"), "CRUDEOIL": ("MCX", "OPTFUT")}
+
+
+async def atm_option(underlying: str, spot: float, side: int, today: str) -> dict:
+    """The at-the-money option of the nearest expiry that is not over (today's date counts): a call for a BUY signal (side > 0), a put for a SELL.
+    ATM = the strike closest to `spot` (the lower one when two are equally close)."""
+    d = await _load()
+    ex, kind = OPTIONS[underlying.upper()]
+    kind_ce = "CE" if side > 0 else "PE"
+    rows = d[(d.SEM_EXM_EXCH_ID == ex) & (d.SEM_INSTRUMENT_NAME == kind) & d.sym.str.startswith(underlying.upper() + "-") & (d.SEM_OPTION_TYPE == kind_ce)]
+    rows = rows[rows["exp"].dt.normalize() >= pd.Timestamp(today)]
+    if rows.empty:
+        raise LookupError(f"no {kind_ce} options listed for {underlying}")
+    rows = rows[rows["exp"].dt.normalize() == rows["exp"].dt.normalize().min()]
+    strikes = rows["SEM_STRIKE_PRICE"].astype(float)
+    pick = rows.assign(_gap=(strikes - spot).abs(), _k=strikes).sort_values(["_gap", "_k"]).iloc[0]
+    out = _row(pick, INDICES[underlying.upper()][1], kind)
+    return {**out, "sid": out["dhan_security_id"], "segment": out["dhan_segment"], "strike": float(pick["SEM_STRIKE_PRICE"]), "opt_type": kind_ce,
+            "expiry": pick["exp"].strftime("%Y-%m-%d")}
