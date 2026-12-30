@@ -305,3 +305,21 @@ def test_settings_api_needs_LIVE_typed_for_real_orders_and_the_generic_endpoint_
     assert out["markets"]["NIFTY"] == {"mode": "live", "lots": 2}
     run(main.put_settings({"options": {"markets": {"SENSEX": {"mode": "live"}}}}, s={}))
     assert main.settings.options["markets"]["SENSEX"]["mode"] == "off"
+
+
+def test_quote_requests_are_spaced_so_dhan_does_not_answer_429(monkeypatch):
+    import time
+    from app.brokers import dhan
+    times = []
+
+    def handler(req):
+        times.append(time.monotonic())
+        return httpx.Response(200, json={"data": {"NSE_FNO": {"1": {"last_price": 5.0}}}})
+    real = httpx.AsyncClient
+    monkeypatch.setattr(dhan.httpx, "AsyncClient", lambda **kw: real(transport=httpx.MockTransport(handler), **kw))
+    monkeypatch.setattr(dhan, "QUOTE_GAP", 0.2)
+
+    async def go():
+        await asyncio.gather(dhan.ltp("C", "t", {("NSE_FNO", "1")}), dhan.ltp("C", "t", {("NSE_FNO", "1")}))
+    asyncio.run(go())
+    assert len(times) == 2 and times[1] - times[0] >= 0.19

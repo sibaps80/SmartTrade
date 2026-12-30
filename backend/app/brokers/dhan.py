@@ -1,3 +1,6 @@
+import asyncio
+import time
+
 import httpx
 from .base import Broker
 
@@ -76,13 +79,24 @@ async def consume_consent(app_id: str, app_secret: str, token_id: str) -> dict:
 
 
 # ---------------- option trades: prices and orders ----------------
+QUOTE_GAP = 1.1          # seconds between quote requests (Dhan allows about one a second; faster ones get a 429)
+_quote_lock = asyncio.Lock()
+_last_quote = 0.0
+
+
 async def ltp(client_id: str, token: str, pairs) -> dict:
     """{(segment, security_id): last price} for a set of (segment, security_id). Dhan allows about one quote request a second."""
     body: dict = {}
     for seg, sid in pairs:
         body.setdefault(seg, []).append(int(sid))
-    async with httpx.AsyncClient(timeout=15) as c:
-        r = await c.post(f"{BASE}/marketfeed/ltp", headers={**headers(token), "client-id": client_id}, json=body)
+    global _last_quote
+    async with _quote_lock:   # one at a time, at least QUOTE_GAP apart: an entry asks for the index price and then the option price straight after it
+        await asyncio.sleep(max(0.0, _last_quote + QUOTE_GAP - time.monotonic()))
+        try:
+            async with httpx.AsyncClient(timeout=15) as c:
+                r = await c.post(f"{BASE}/marketfeed/ltp", headers={**headers(token), "client-id": client_id}, json=body)
+        finally:
+            _last_quote = time.monotonic()
     if r.status_code >= 300:
         raise RuntimeError(f"quote {r.status_code} {r.text[:100]}")
     out = {}
