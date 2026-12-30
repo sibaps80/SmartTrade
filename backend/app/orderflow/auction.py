@@ -13,6 +13,14 @@ from .signals import OFConfig
 SESSIONS = {"NIFTY": ("15:00", "15:15"), "BANKNIFTY": ("15:00", "15:15"), "SENSEX": ("15:00", "15:15"), "CRUDEOIL": ("23:00", "23:15"), "NATURALGAS": ("23:00", "23:15")}
 
 WARMUP_SEC = 3600        # no signals until the day has an hour of profile
+OPENS = {"NIFTY": "09:15", "BANKNIFTY": "09:15", "SENSEX": "09:15", "CRUDEOIL": "09:00", "NATURALGAS": "09:00"}  # IST; the warm-up hour counts from here, so a late-starting recorder does not push it back
+CONT_LOOKBACK = 6        # continuation: the candle closes beyond the extreme of the 6 candles before it...
+CONT_DELTA = 0.20        # ...with delta of at least this share of its volume on the trade's side
+CONT_VOLUME = 0.8        # ...and at least this share of the median candle volume
+TRAIL_MARKETS = {"CRUDEOIL", "NATURALGAS"}   # replay of 15-30 Dec: trailing paid more than a fixed 2R on MCX, less on Nifty / Bank Nifty (trends ran to the close)
+TRAIL_AFTER = 1.0        # a trailing continuation trade has no fixed target: once it is this many R in profit the stop trails...
+TRAIL_BARS = 3           # ...one row beyond the last 3 candles (it only ever tightens)
+WARN_FLOW = 0.20         # warning: two candles in a row with delta this share of volume against the trade
 EXHAUSTION_RATIO = 0.25  # extreme row holds under this share of an average row
 DIVERGENCE_WINDOW = 8     # the new extreme is one of the last 8 closed candles
 DIVERGENCE_LOOKBACK = 24  # ...and is compared with the extreme before it, up to 24 candles back
@@ -119,6 +127,29 @@ def _trapped(prior: list[FootprintBar], b: FootprintBar, depth: float | None, va
     return None
 
 
+def _continuation(prior: list[FootprintBar], b: FootprintBar, depth: float | None, val: float, poc: float, vah: float, med: float) -> dict | None:
+    """One-sided move: the candle closes outside value at a new 6-candle extreme, with aggressive delta, volume and a 6-candle CVD trend
+    all on the trade's side. The other setups wait for a first close outside value or a turn; this one joins a move already running.
+    Stop beyond the last 3 candles, target 2R."""
+    row, n = b.tick, len(prior)
+    if n < CONT_LOOKBACK + 1 or not b.volume or b.volume < CONT_VOLUME * med:
+        return None
+    last = prior[-CONT_LOOKBACK:]
+    for side in (-1, 1):  # side = the trade: -1 SELL a move down below value, +1 BUY a move up above it. The resting-order (depth) filter is not used: in a trend the book always leans against it
+        outside = b.close < val if side < 0 else b.close > vah
+        new_extreme = b.close < min(x.low for x in last) if side < 0 else b.close > max(x.high for x in last)
+        if not (outside and new_extreme) or b.delta * side < CONT_DELTA * b.volume or (b.cvd - prior[-CONT_LOOKBACK].cvd) * side <= 0:
+            continue
+        recent = prior[-2:] + [b]
+        stop = max(x.high for x in recent) + row if side < 0 else min(x.low for x in recent) - row
+        risk = (stop - b.close) * -side
+        if risk <= 0:
+            continue
+        return {"t": b.start, "side": side, "setup": "continuation: new " + ("low" if side < 0 else "high") + " outside value", "entry": b.close,
+                "stop": round(stop, 2), "target": round(b.close + side * 2 * risk, 2), "val": val, "poc": poc, "vah": vah, "delta": b.delta, "depth": depth}
+    return None
+
+
 def evaluate_bar(prior: list[FootprintBar], b: FootprintBar, depth: float | None, cfg: OFConfig) -> dict | None:
     row = b.tick
     val, poc, vah = value_area(prior, row)
@@ -153,7 +184,7 @@ def evaluate_bar(prior: list[FootprintBar], b: FootprintBar, depth: float | None
         if setup:
             return {"t": b.start, "side": side, "setup": setup, "entry": b.close, "stop": round(stop, 2), "target": round(target, 2),
                     "val": val, "poc": poc, "vah": vah, "delta": b.delta, "depth": depth}
-    return _divergence(prior, b, depth, val, poc, vah) or _trapped(prior, b, depth, val, poc, vah)
+    return _divergence(prior, b, depth, val, poc, vah) or _trapped(prior, b, depth, val, poc, vah) or _continuation(prior, b, depth, val, poc, vah, median(x.volume for x in prior))
 
 
 def _hhmm(ts: float) -> str:
@@ -177,7 +208,8 @@ def mark_points(sigs: list[dict], bars: list[dict], tf: int, underlying: str) ->
         for b in bars:
             if b["t"] < x["t"] + tf:
                 continue
-            if (b["l"] <= x["stop"]) if s > 0 else (b["h"] >= x["stop"]):
+            stop = x.get("stop0", x["stop"])
+            if (b["l"] <= stop) if s > 0 else (b["h"] >= stop):
                 pt["stopped"], pt["end"] = True, b["t"]
                 break
             pt["hit1"] = pt["hit1"] or ((b["h"] >= t1) if s > 0 else (b["l"] <= t1))
@@ -187,20 +219,34 @@ def mark_points(sigs: list[dict], bars: list[dict], tf: int, underlying: str) ->
                 break
 
 
-def run(dicts: list[dict], row: float, tf: int, cfg: OFConfig, now: float, session: tuple[str, str] | None = None) -> list[dict]:
+def _warnings(trade: dict, prior: list[FootprintBar], b: FootprintBar, prev: FootprintBar, depth: float | None, cfg: OFConfig, row: float) -> list[str]:
+    """Signs on a closed candle that an open trade may be turning against its owner (a prompt to take profit or tighten the stop)."""
+    s, out = trade["side"], []   # (closing back inside value was tried as a third warning: it fired on most trades and acting on it cost R)
+    opp = evaluate_bar(prior, b, depth, cfg)
+    if opp and opp["side"] == -s and not opp["setup"].startswith(("breakout", "continuation")):
+        out.append("opposite setup: " + opp["setup"])
+    if b.volume and prev.volume and b.delta * s <= -WARN_FLOW * b.volume and prev.delta * s <= -WARN_FLOW * prev.volume:
+        out.append("two candles of aggressive " + ("buying" if s < 0 else "selling"))
+    return out
+
+
+def run(dicts: list[dict], row: float, tf: int, cfg: OFConfig, now: float, session: tuple[str, str] | None = None, opens: str | None = None, trail: bool = False) -> list[dict]:
     """dicts: footprint bars of one session (to_dict() plus optional 'depth'). One trade at a time.
-    session = (no new trade from, close all at) as IST "HH:MM"; an open trade is closed at the close of the candle that ends at that time."""
+    session = (no new trade from, close all at) as IST "HH:MM"; an open trade is closed at the close of the candle that ends at that time.
+    opens = the market's opening time "HH:MM": the warm-up hour counts from it (without it, from the first candle).
+    trail = continuation trades trail their stop instead of aiming at a fixed 2R."""
     no_new, close_at = session or ("99:99", "99:99")
+    warm_until = f"{int(opens[:2]) + 1:02d}{opens[2:]}" if opens else None
     bars = [FootprintBar(d["t"], row, d["o"], d["h"], d["l"], d["c"], {float(p): v for p, v in d["levels"].items()},
                          d["delta"], d["volume"], cvd=d.get("cvd", 0.0)) for d in dicts]
     out, open_ = [], None
     for i, b in enumerate(bars):
         if open_:
-            s, risk = open_["side"], abs(open_["entry"] - open_["stop"])
+            s, risk = open_["side"], abs(open_["entry"] - open_["stop0"])
             hit_stop = (b.low <= open_["stop"]) if s > 0 else (b.high >= open_["stop"])
-            hit_target = (b.high >= open_["target"]) if s > 0 else (b.low <= open_["target"])
+            hit_target = not open_["trail"] and ((b.high >= open_["target"]) if s > 0 else (b.low <= open_["target"]))
             if hit_stop:  # if one bar touches both, assume the stop came first
-                open_.update(result="stop", r=-1.0)
+                open_.update(result="stop" if open_["stop"] == open_["stop0"] else "trail", r=round((open_["stop"] - open_["entry"]) * s / risk, 2))
                 open_ = None
             elif hit_target:
                 open_.update(result="target", r=round(abs(open_["target"] - open_["entry"]) / risk, 2))
@@ -210,12 +256,22 @@ def run(dicts: list[dict], row: float, tf: int, cfg: OFConfig, now: float, sessi
                 open_ = None
             else:
                 open_["r"] = round((b.close - open_["entry"]) * s / risk, 2)
+                if b.start + tf > now:  # still forming: no trail or warning from half a candle
+                    continue
+                if open_["trail"]:
+                    open_["best"] = max(open_["best"], ((b.high if s > 0 else b.low) - open_["entry"]) * s / risk)
+                    if open_["best"] >= TRAIL_AFTER:
+                        last = bars[max(0, i - TRAIL_BARS + 1):i + 1]
+                        new_stop = min(x.low for x in last) - row if s > 0 else max(x.high for x in last) + row
+                        open_["stop"] = round(max(open_["stop"], new_stop) if s > 0 else min(open_["stop"], new_stop), 2)
+                for why in _warnings(open_, bars[:i], b, bars[i - 1], depth=dicts[i].get("depth"), cfg=cfg, row=row):
+                    open_["warn"].append({"t": b.start, "why": why, "r": open_["r"]})
                 continue
             # the trade ended on this candle: a new signal may still come from it (a reversal arrives exactly as the old trade stops)
-        if b.start + tf > now or b.start - bars[0].start < WARMUP_SEC or _hhmm(b.start + tf) >= no_new:
+        if b.start + tf > now or (_hhmm(b.start) < warm_until or i < max(3, WARMUP_SEC // tf // 2) if warm_until else b.start - bars[0].start < WARMUP_SEC) or _hhmm(b.start + tf) >= no_new:
             continue
         sig = evaluate_bar(bars[:i], b, dicts[i].get("depth"), cfg)
         if sig:
-            open_ = {**sig, "result": "open", "r": 0.0}
+            open_ = {**sig, "result": "open", "r": 0.0, "stop0": sig["stop"], "trail": trail and sig["setup"].startswith("continuation"), "best": 0.0, "warn": []}
             out.append(open_)
     return out

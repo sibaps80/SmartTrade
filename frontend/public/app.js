@@ -64,7 +64,7 @@ function beep(side) {
   try {
     const c = chime.ctx = chime.ctx || new (window.AudioContext || window.webkitAudioContext)();
     if (c.state === 'suspended') c.resume();
-    [side > 0 ? [660, 880] : [880, 660], [side > 0 ? 880 : 660, side > 0 ? 1100 : 440]].forEach(([f0, f1], k) => {  // two rising (BUY) or falling (SELL) notes
+    (side === 0 ? [[440, 440], [440, 440]] : [side > 0 ? [660, 880] : [880, 660], [side > 0 ? 880 : 660, side > 0 ? 1100 : 440]]).forEach(([f0, f1], k) => {  // two rising (BUY) or falling (SELL) notes; two flat low notes (side 0) = a warning on a running trade
       const o = c.createOscillator(), v = c.createGain(), t = c.currentTime + k * 0.22;
       o.type = 'sine'; o.frequency.setValueAtTime(f0, t); o.frequency.linearRampToValueAtTime(f1, t + 0.18);
       v.gain.setValueAtTime(0.0001, t); v.gain.exponentialRampToValueAtTime(0.4, t + 0.02); v.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
@@ -82,6 +82,9 @@ async function pollChime() {
     if (fresh.length) { beep(fresh[fresh.length - 1][1].side); const [, x, u] = fresh[fresh.length - 1]; chime.last = `${u} ${x.side > 0 ? 'BUY' : 'SELL'} ${x.setup}`; if ($('#snd')) $('#snd').title = 'Last alert: ' + chime.last; }
   }
   chime.seen = new Set(now.map(a => a[0]));
+  const warns = now.flatMap(([, x, u]) => (x.warn || []).map((w, k) => w.why.startsWith('opposite') ? `${u}:${x.t}:w${k}` : null).filter(Boolean));  // an opposite reversal setup on a running trade
+  if (chime.seenW && warns.some(k => !chime.seenW.has(k))) beep(0);
+  chime.seenW = new Set(warns);
 }
 setInterval(() => { if (!document.hidden) pollChime().catch(() => {}); }, 10000);
 
@@ -274,7 +277,7 @@ const aiCell = (a, side) => a ? `<td title="${esc(a.model)} · ${a.ms} ms · the
 const ptMark = (hit, pt) => hit ? '<b class="buy">✓</b>' : pt.stopped ? '<b class="sell">✗</b>' : '<span class="hint">…</span>';
 const ptCell = x => x.pt ? `<td title="Point targets from the entry. ✓ reached before the strategy stop, ✗ stopped first, … still open">T1 ${fmt(x.pt.t1)} ${ptMark(x.pt.hit1, x.pt)}${x.pt.t2 ? `<br>T2 ${fmt(x.pt.t2)} ${ptMark(x.pt.hit2, x.pt)}` : ''}</td>` : `<td>${fmt(x.target)}</td>`;
 const signalRows = list => `<table><tr><th>Time</th>${list[0]?.u ? '<th>Market</th>' : ''}<th>Signal</th><th>Setup</th><th>Entry</th><th>Stop</th><th>Target</th><th>Result</th><th>AI check</th></tr>${list.slice().reverse().map(x =>
-  `<tr><td>${new Date(x.t * 1000).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' })}</td>${x.u ? `<td>${x.u}</td>` : ''}<td class="${x.side > 0 ? 'buy' : 'sell'}"><b>${x.side > 0 ? 'BUY' : 'SELL'}</b></td><td>${x.setup}</td><td>${fmt(x.entry)}</td><td>${fmt(x.stop)}</td>${ptCell(x)}<td class="${x.r >= 0 ? 'buy' : 'sell'}">${x.result} ${x.r > 0 ? '+' : ''}${x.r}R</td>${aiCell(x.ai, x.side)}</tr>`).join('')}</table>`;
+  `<tr><td>${new Date(x.t * 1000).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' })}</td>${x.u ? `<td>${x.u}</td>` : ''}<td class="${x.side > 0 ? 'buy' : 'sell'}"><b>${x.side > 0 ? 'BUY' : 'SELL'}</b></td><td>${x.setup}</td><td>${fmt(x.entry)}</td><td${x.stop0 != null && x.stop !== x.stop0 ? ` title="Started at ${fmt(x.stop0)}"` : ''}>${fmt(x.stop)}${x.stop0 != null && x.stop !== x.stop0 ? ' <span class="hint">trailing</span>' : ''}</td>${ptCell(x)}<td class="${x.r >= 0 ? 'buy' : 'sell'}">${x.result} ${x.r > 0 ? '+' : ''}${x.r}R${x.warn?.length && x.result === 'open' ? `<br><span class="sell" title="${esc(x.warn.map(w => istTime(w.t + 300) + ' ' + w.why + ' (' + w.r + 'R)').join('\n'))}">⚠ ${esc(x.warn[x.warn.length - 1].why)}</span>` : ''}</td>${aiCell(x.ai, x.side)}</tr>`).join('')}</table>`;
 const profileText = p => `POC ${fmt(p.poc)} · VAH ${fmt(p.vah)} · VAL ${fmt(p.val)}`;
 /* histogram against the right edge (rows inside the value area darker) + POC / VAH / VAL lines */
 const valueLevels = (p, step) => [['VAH', p.vah, '#7c3aed'], ['POC', p.poc + step / 2, '#d97706'], ['VAL', p.val, '#7c3aed']];

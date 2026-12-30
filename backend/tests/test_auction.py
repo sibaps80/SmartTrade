@@ -176,3 +176,63 @@ def test_natural_gas_is_recorded_and_has_a_row_size_and_session():
     from app import instruments, main, recorder
     assert "NATURALGAS" in recorder.UNDERLYINGS and "NATURALGAS" in instruments.INDICES
     assert main.ROWS["NATURALGAS"] > 0 and "NATURALGAS" in main.auction.SESSIONS
+
+
+def fbar(i, o, h, l, c, levels, cvd):
+    d = bar(i, o, h, l, c, levels)
+    return auction.FootprintBar(d["t"], 1.0, o, h, l, c, {float(p): v for p, v in levels.items()}, d["delta"], d["volume"], cvd=cvd)
+
+
+# a down move that has already left value: six candles, each lower, CVD falling
+DOWN = [fbar(12 + k, 99 - k, 100 - k, 98 - k, 98 - k, {98 - k: [15, 5]}, -10 * (k + 1)) for k in range(6)]
+PRIOR = [fbar(i, 102, 104, 100, 102, {100: [5, 5], 101: [10, 10], 102: [30, 30], 103: [10, 10], 104: [5, 5]}, 0) for i in range(12)] + DOWN
+
+
+def test_continuation_sell_joins_a_move_that_is_already_below_value():
+    b = fbar(18, 93, 93.5, 89, 90, {90: [80, 5], 91: [60, 5], 92: [30, 5]}, -100)   # new low, heavy aggressive selling
+    s = auction.evaluate_bar(PRIOR, b, None, CFG)
+    assert (s["side"], s["setup"], s["entry"]) == (-1, "continuation: new low outside value", 90)
+    assert auction.evaluate_bar(PRIOR, b, 1.5, CFG)["setup"].startswith("continuation")   # the book leaning against a trend does not block it
+    assert s["stop"] == 97 and s["target"] == 90 - 2 * 7   # stop one row above the highest high of the last 3 candles (96), target 2R
+
+
+def test_no_continuation_when_delta_cvd_or_the_new_low_is_missing():
+    weak_delta = fbar(18, 93, 93.5, 89, 90, {90: [30, 30], 91: [30, 30], 92: [30, 30]}, -100)
+    cvd_up = fbar(18, 93, 93.5, 89, 90, {90: [80, 5], 91: [60, 5], 92: [30, 5]}, 50)
+    no_new_low = fbar(18, 93, 93.5, 96, 96, {96: [80, 5]}, -100)
+    for b in (weak_delta, cvd_up, no_new_low):
+        s = auction.evaluate_bar(PRIOR, b, None, CFG)
+        assert not s or not s["setup"].startswith("continuation")
+
+
+def test_warmup_hour_counts_from_the_market_open_not_from_the_first_recorded_candle():
+    t0 = 9 * 3600 + 25 * 60 - 19800   # recording starts 09:25 IST
+    bars = [dict(b, t=t0 + i * 300) for i, b in enumerate(BALANCE[:11])]   # last balance candle 10:20
+    breakout = dict(bar(11, 103, 107, 103, 107, {103: [1, 5], 104: [2, 30], 105: [3, 60], 106: [2, 70], 107: [1, 40]}), t=t0 + 11 * 300)   # 10:20 close = 10:25
+    assert auction.run(bars + [breakout], 1.0, 300, CFG, now=10**9) == []                           # 55 minutes after the first candle
+    assert len(auction.run(bars + [breakout], 1.0, 300, CFG, now=10**9, opens="09:15")) == 1        # but past 10:15
+
+
+def test_continuation_trails_its_stop_and_exits_on_it_when_trailing_is_on():
+    # sell at 90 (stop 97, 2R target 76); price keeps falling for four candles, then bounces through the trailed stop
+    prior = [dict(bar(i, 102, 104, 100, 102, {100: [5, 5], 101: [10, 10], 102: [30, 30], 103: [10, 10], 104: [5, 5]}), cvd=0) for i in range(12)]
+    prior += [dict(bar(12 + k, 99 - k, 100 - k, 98 - k, 98 - k, {98 - k: [15, 5]}), cvd=-10 * (k + 1)) for k in range(6)]
+    cont = dict(bar(18, 93, 93.5, 89, 90, {90: [80, 5], 91: [60, 5], 92: [30, 5]}), cvd=-100)
+    d1, d2, d3, d4 = (dict(bar(19 + k, o, h, l, c, {c: [20, 5]}), cvd=-110) for k, (o, h, l, c) in enumerate([(90, 90, 82, 83), (83, 84, 78, 79), (79, 80, 76, 77), (77, 78, 74, 75)]))
+    bounce = dict(bar(23, 75, 88, 75, 87, {87: [20, 5]}), cvd=-105)
+    [fixed] = auction.run(prior + [cont, d1, d2, d3], 1.0, 300, CFG, now=10**9)
+    assert (fixed["result"], fixed["r"], fixed["stop"]) == ("target", 2.0, 97)   # fixed 2R: out at 76
+    [t] = auction.run(prior + [cont, d1, d2, d3, d4, bounce], 1.0, 300, CFG, now=10**9, trail=True)
+    assert t["trail"] and t["stop0"] == 97 and t["stop"] == 85    # one row above the highest high of the last three candles (84)
+    assert (t["result"], t["r"]) == ("trail", 0.71)                # out at 85: 5 points of a 7 point risk
+
+
+def test_an_opposite_reversal_setup_warns_a_running_trade():
+    # sell the continuation, then a candle that absorbs the selling at the low and closes strong: warning on the open trade
+    cont = dict(bar(18, 93, 93.5, 89, 90, {90: [80, 5], 91: [60, 5], 92: [30, 5]}), cvd=-100)
+    prior = [dict(bar(i, 102, 104, 100, 102, {100: [5, 5], 101: [10, 10], 102: [30, 30], 103: [10, 10], 104: [5, 5]}), cvd=0) for i in range(12)]
+    prior += [dict(bar(12 + k, 99 - k, 100 - k, 98 - k, 98 - k, {98 - k: [15, 5]}), cvd=-10 * (k + 1)) for k in range(6)]
+    flow1 = dict(bar(19, 90, 90.5, 88, 89, {88: [5, 60], 89: [5, 60], 90: [5, 20]}), cvd=-90)
+    flow2 = dict(bar(20, 89, 90, 88, 89.5, {88: [5, 70], 89: [5, 70], 90: [5, 20]}), cvd=-80)   # two candles of aggressive buying against the short
+    [t] = auction.run(prior + [cont, flow1, flow2], 1.0, 300, CFG, now=10**9)
+    assert t["side"] == -1 and any(w["why"].startswith("two candles of aggressive buying") for w in t["warn"])

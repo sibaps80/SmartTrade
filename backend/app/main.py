@@ -369,7 +369,7 @@ async def scan_signals():
         row = settings.row_size if u == settings.underlying else ROWS[u]
         ticks = await db.load_ticks(d["security_id"], start, start + 86400)
         h = await asyncio.to_thread(build_history, ticks, tf, row, cfg.imb_ratio, cfg.min_level_vol)
-        sigs = await asyncio.to_thread(auction.run, h["bars"], row, tf, cfg, time.time(), auction.SESSIONS.get(u))
+        sigs = await asyncio.to_thread(auction.run, h["bars"], row, tf, cfg, time.time(), auction.SESSIONS.get(u), auction.OPENS.get(u), u in auction.TRAIL_MARKETS)
         auction.mark_points(sigs, h["bars"], tf, u)
         checks = await db.load_checks(d["security_id"], start, start + 86400)
         for x in sigs:
@@ -380,6 +380,10 @@ async def scan_signals():
                 ADVICE_Q.put_nowait((u, d["security_id"], x, [b for b in h["bars"] if b["t"] <= x["t"]][-5:]))
         SIGNALS[u] = {"security_id": d["security_id"], "symbol": d["symbol"], "row": row, "signals": sigs}
         for x in sigs:
+            for k, w in enumerate(x.get("warn", [])):
+                if (u, x["t"], k) not in _announced:
+                    _announced.add((u, x["t"], k))
+                    print(f"warning {u} {'BUY' if x['side'] > 0 else 'SELL'} {x['setup']}: {w['why']} ({w['r']}R)", flush=True)
             if (u, x["t"]) not in _announced:
                 _announced.add((u, x["t"]))
                 print(f"signal {u} {'BUY' if x['side'] > 0 else 'SELL'} {x['setup']} @ {x['entry']}", flush=True)
@@ -550,7 +554,7 @@ async def history_bars(security_id: str, day: str, tf: int = 300, row: float = 1
     cfg = OFConfig(**settings.of)
     def build():
         h = build_history(ticks, tf, row, cfg.imb_ratio, cfg.min_level_vol)
-        sigs = auction.run(h["bars"], row, tf, cfg, time.time(), auction.SESSIONS.get(u))
+        sigs = auction.run(h["bars"], row, tf, cfg, time.time(), auction.SESSIONS.get(u), auction.OPENS.get(u), u in auction.TRAIL_MARKETS)
         auction.mark_points(sigs, h["bars"], tf, u)
         return {**h, "signals": sigs}
     out = await asyncio.to_thread(build)
