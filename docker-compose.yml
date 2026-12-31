@@ -25,6 +25,9 @@ services:
       OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
       ADVISOR: ${ADVISOR:-on}               # off = no AI second opinion on signals
       DEMO_LOGIN: ${DEMO_LOGIN:-off}        # on = passwordless demo login (local development only)
+      FP_STRICT: ${FP_STRICT:-off}                    # on = unknown trade sides are kept apart, not guessed
+      SIGNAL_GATE: ${SIGNAL_GATE:-off}                # on = no option entry on a signal built from poor data
+      SIGNAL_PROVISIONAL: ${SIGNAL_PROVISIONAL:-off}  # on = also evaluate the candle still forming (never traded)
     volumes:
       - ./data:/data
     depends_on:
