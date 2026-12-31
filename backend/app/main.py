@@ -11,7 +11,7 @@ from fastapi.responses import RedirectResponse
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
-from . import advisor, config, db, instruments, optrade, tokenstore
+from . import advisor, config, db, instruments, optrade, signalmgr, tokenstore
 from .backtest import data as btdata
 from .backtest.engine import run_grid
 from .backtest.strategies import STRATEGIES, COMMON
@@ -22,7 +22,7 @@ from .brokers.zerodha import KiteBroker
 from .chain import ChainRecorder, ist
 from .engine import Engine
 from .feed import dhan_feed, simulator
-from .orderflow import auction
+from .orderflow import auction, footprint
 from .news import collector as news_collector, rules as news_rules
 from .orderflow.signals import OFConfig
 from .recorder import Recorder, build_history
@@ -404,10 +404,20 @@ async def scan_signals():
     for d in [d for d in await db.recorded_days() if d["day"] == day]:
         u = d["underlying"]
         row = settings.row_size if u == settings.underlying else ROWS[u]
-        ticks = await db.load_ticks(d["security_id"], start, start + 86400)
+        ticks = await db.load_ticks(d["security_id"], start, start + 86400, meta=footprint.STRICT)
         h = await asyncio.to_thread(build_history, ticks, tf, row, cfg.imb_ratio, cfg.min_level_vol)
         sigs = await asyncio.to_thread(auction.run, h["bars"], row, tf, cfg, time.time(), auction.SESSIONS.get(u), auction.OPENS.get(u), u in auction.TRAIL_MARKETS)
         auction.mark_points(sigs, h["bars"], tf, u)
+        now = time.time()
+        by_t, stale = {b["t"]: b for b in h["bars"]}, recorder.q.stale(d["security_id"], u, now)
+        prov = []
+        if signalmgr.PROVISIONAL:   # the candle still forming, judged by the same rules; kept apart, never traded
+            run = lambda at: auction.run(h["bars"], row, tf, cfg, at, auction.SESSIONS.get(u), auction.OPENS.get(u), u in auction.TRAIL_MARKETS)
+            prov = await asyncio.to_thread(signalmgr.provisional, h["bars"], tf, now, run)
+        gate = (lambda x: signalmgr.block_reason(stale, by_t[x["t"]].get("coverage"))) if signalmgr.GATE else None
+        for kind, sid in signalmgr.BOOK.update(d["security_id"], sigs, prov, now, gate):
+            if kind != "confirmed":
+                print(f"signal {kind} {sid}", flush=True)
         checks = await db.load_checks(d["security_id"], start, start + 86400)
         for x in sigs:
             if x["t"] in checks:
@@ -415,7 +425,7 @@ async def scan_signals():
             elif advisor.ENABLED and (d["security_id"], x["t"]) not in _queued:  # new signal: ask the local model once
                 _queued.add((d["security_id"], x["t"]))
                 ADVICE_Q.put_nowait((u, d["security_id"], x, [b for b in h["bars"] if b["t"] <= x["t"]][-40:]))  # the continuation rules look back 6 candles and a median
-        SIGNALS[u] = {"security_id": d["security_id"], "symbol": d["symbol"], "row": row, "signals": sigs}
+        SIGNALS[u] = {"security_id": d["security_id"], "symbol": d["symbol"], "row": row, "signals": sigs, "provisional": prov}
         for x in sigs:
             for k, w in enumerate(x.get("warn", [])):
                 if (u, x["t"], k) not in _announced:
@@ -620,7 +630,7 @@ async def history_bars(security_id: str, day: str, tf: int = 300, row: float = 1
         start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() - 19800  # IST midnight
     except ValueError:
         raise HTTPException(400, "day must be YYYY-MM-DD")
-    ticks = await db.load_ticks(security_id, start, start + 86400)
+    ticks = await db.load_ticks(security_id, start, start + 86400, meta=footprint.STRICT)
     cfg = OFConfig(**settings.of)
     def build():
         h = build_history(ticks, tf, row, cfg.imb_ratio, cfg.min_level_vol)

@@ -16,6 +16,8 @@ class OFConfig:
     depth_ratio_min: float = 1.1   # top-20 bid/ask qty must favour direction by this factor
     use_vwap: bool = True          # long only above VWAP, short only below
     adx_min: float = 0.0           # 0 disables trend-strength filter
+    reversal_setups: bool = True   # False: only breakout and continuation signals (absorption, exhaustion, divergence, trapped are dropped)
+    min_momentum: float = 0.0      # a signal needs the last 3 candles' delta to be this share of their volume on its side (0 = off)
 
 
 @dataclass

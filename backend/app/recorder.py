@@ -4,6 +4,7 @@ Dhan has no historical orderflow, so what is not captured here is gone. Separate
 """
 import asyncio
 import json
+import os
 import struct
 import time
 from datetime import datetime, timezone
@@ -11,9 +12,11 @@ from datetime import datetime, timezone
 import websockets
 
 from . import db, instruments
+from .quality import FeedQuality, classify_packet, market_open
 from .feed.dhan_feed import FEED, disconnect_reason, parse_full_depth, parse_quote
 from .orderflow.footprint import FootprintBuilder
 
+TICK_META = os.environ.get("TICK_META", "on").lower() != "off"   # off: rows are stored without the quality columns (NULL)
 UNDERLYINGS = ["NIFTY", "BANKNIFTY", "SENSEX", "CRUDEOIL", "NATURALGAS"]
 
 
@@ -35,6 +38,7 @@ class Recorder:
         self.buf: list[tuple] = []
         self._vol: dict[str, int] = {}
         self._book: dict[str, tuple] = {}
+        self.q = FeedQuality()                   # packet repeats, disorder, gaps and silence per instrument
         self._listeners: dict[str, list] = {}   # security_id -> callbacks that get this instrument's events
         self._feed_ev = None                     # last connection state, sent to every new listener
 
@@ -75,7 +79,9 @@ class Recorder:
                 cb(self._feed_ev)
 
     def status(self) -> dict:
-        return {"state": self.state, "detail": self.detail, "instruments": list(self.info.values()), "unsaved": len(self.buf)}
+        now = time.time()
+        inst = [{**i, "quality": {**self.q.report(s), "stale": self.q.stale(s, i.get("underlying"), now)}} for s, i in self.info.items()]
+        return {"state": self.state, "detail": self.detail, "instruments": inst, "unsaved": len(self.buf)}
 
     def on_packet(self, m: bytes, ts: float):
         """A row is stored only when traded volume goes up, with the quote from BEFORE that trade."""
@@ -96,6 +102,9 @@ class Recorder:
         bids, asks = parse_full_depth(m)
         if bids and asks:
             self._book[sec] = (bids[0][0], asks[0][0], sum(x for _, x in bids), sum(x for _, x in asks))
+        ltt = struct.unpack_from("<i", m, 14)[0]   # exchange last-trade time as sent (epoch base not verified): kept apart from our receive time
+        obs = self.q.observe(sec, ts, ltt, ltp, vol, q[2], (bids[0][0] if bids else None, asks[0][0] if asks else None),
+                             live=market_open(self.info[sec].get("underlying"), ts))
         for cb in list(self._listeners.get(sec, [])):
             if last is not None and vol > last:  # trade first: the engine classifies it against the quote from BEFORE this packet
                 cb({"type": "trade", "ts": ts, "price": round(ltp, 2), "qty": vol - last})
@@ -105,7 +114,9 @@ class Recorder:
         if last is None or vol <= last:
             return
         oi = struct.unpack_from("<i", m, 34)[0]
-        self.buf.append((sec, ts, round(ltp, 2), vol - last, *book, oi))
+        kind, vq, conf = classify_packet(vol - last, q[2])
+        meta = (kind, vq, conf, ltt or None, obs["seq"], vol, obs["prev_ts"]) if TICK_META else (None,) * 7
+        self.buf.append((sec, ts, round(ltp, 2), vol - last, *book, oi, *meta))
         self.info[sec]["ticks"] += 1
         self.info[sec]["last"] = ts
 
@@ -149,6 +160,7 @@ class Recorder:
                     async with websockets.connect(FEED.format(t=token, c=client_id), ping_interval=20, ping_timeout=60, open_timeout=15) as ws:
                         self._vol.clear()
                         self._book.clear()
+                        self.q.reconnect()
                         await ws.send(json.dumps({"RequestCode": 21, "InstrumentCount": len(subs), "InstrumentList": subs}))
                         self.state, self.detail = "recording", ""
                         self._status("subscribed")
@@ -173,13 +185,14 @@ class Recorder:
             flusher.cancel()
 
 
-def build_history(ticks: list[tuple], tf: int, row: float, ratio: float, min_vol: float) -> dict:
-    """ticks: (ts, price, qty, bid, ask[, bid_qty, ask_qty]) in time order -> footprint bars for any timeframe / row size."""
-    fb, bars, depth = FootprintBuilder(tf, row), [], None
+def build_history(ticks: list[tuple], tf: int, row: float, ratio: float, min_vol: float, strict: bool | None = None) -> dict:
+    """ticks: (ts, price, qty, bid, ask[, bid_qty, ask_qty[, kind, vq]]) in time order -> footprint bars for any timeframe / row size.
+    The same FootprintBuilder as live aggregation; strict=None follows FP_STRICT. kind / vq (see quality.py) are used only when present."""
+    fb, bars, depth = FootprintBuilder(tf, row, strict=strict), [], None
     for ts, price, qty, bid, ask, *book in ticks:
         if price <= 0:  # zero-price rows recorded before the recorder dropped them
             continue
-        closed = fb.on_trade(ts, price, qty, bid, ask)
+        closed = fb.on_trade(ts, price, qty, bid, ask, *(book[2:4] if len(book) >= 4 else ()))
         if closed:
             bars.append({**closed.to_dict(ratio, min_vol), "depth": depth})
         depth = round(book[0] / book[1], 3) if book and book[0] and book[1] else None

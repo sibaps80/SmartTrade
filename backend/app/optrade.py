@@ -105,7 +105,7 @@ class OptionTrader:
             if m["mode"] == "off" or u not in signals:
                 continue
             for x in signals[u]["signals"]:
-                if (u, x["t"]) in self.trades or x["result"] != "open" or now > x["t"] + tf + FRESH:
+                if (u, x["t"]) in self.trades or x["result"] != "open" or now > x["t"] + tf + FRESH or x.get("blocked"):
                     continue
                 try:
                     await self._enter(u, x, m, cfg, signals[u], io, now)

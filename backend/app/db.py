@@ -41,6 +41,10 @@ DDL = [
         error VARCHAR(255), etag VARCHAR(255), last_modified VARCHAR(80), items INT DEFAULT 0, new_total INT DEFAULT 0, fails INT DEFAULT 0)""",
     """CREATE TABLE IF NOT EXISTS opt_trades (
         u VARCHAR(16) NOT NULL, t DOUBLE NOT NULL, state VARCHAR(12) NOT NULL, doc JSON NOT NULL, PRIMARY KEY (u, t))""",
+    # what each tick row can claim (see quality.py); rows recorded before these columns existed hold NULL = unknown
+    """ALTER TABLE ticks ADD COLUMN IF NOT EXISTS kind CHAR(1) NULL, ADD COLUMN IF NOT EXISTS vq INT NULL, ADD COLUMN IF NOT EXISTS conf TINYINT UNSIGNED NULL,
+        ADD COLUMN IF NOT EXISTS exch_ts BIGINT NULL, ADD COLUMN IF NOT EXISTS seq BIGINT NULL, ADD COLUMN IF NOT EXISTS cum_vol BIGINT NULL,
+        ADD COLUMN IF NOT EXISTS prev_ts DOUBLE NULL""",
     "ALTER TABLE signal_checks ADD COLUMN IF NOT EXISTS rule VARCHAR(8)",
     "ALTER TABLE signal_checks ADD COLUMN IF NOT EXISTS note VARCHAR(255)",
 ]
@@ -118,7 +122,8 @@ async def save_ticks(rows: list[tuple]):
     if not _pool:
         raise RuntimeError("database not connected")
     async with _pool.acquire() as c, c.cursor() as cur:
-        await cur.executemany("INSERT INTO ticks VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)", rows)
+        await cur.executemany("INSERT INTO ticks (security_id, ts, price, qty, bid, ask, bid_qty, ask_qty, oi, kind, vq, conf, exch_ts, seq, cum_vol, prev_ts) "
+                              "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)", rows)
 
 
 async def save_contracts(rows: list[tuple]):
@@ -136,11 +141,12 @@ async def recorded_days() -> list[dict]:
         return [{"day": str(d), "underlying": u, "security_id": s, "symbol": y} for d, u, s, y in await cur.fetchall()]
 
 
-async def load_ticks(security_id: str, start: float, end: float) -> list[tuple]:
+async def load_ticks(security_id: str, start: float, end: float, meta: bool = False) -> list[tuple]:
+    """meta=True adds each row's kind and verified quantity (NULL for rows recorded before they existed); build_history reads them when present."""
     if not _pool:
         return []
     async with _pool.acquire() as c, c.cursor() as cur:
-        await cur.execute("SELECT ts,price,qty,bid,ask,bid_qty,ask_qty FROM ticks WHERE security_id=%s AND ts>=%s AND ts<%s ORDER BY ts", (security_id, start, end))
+        await cur.execute("SELECT ts,price,qty,bid,ask,bid_qty,ask_qty" + (",kind,vq" if meta else "") + " FROM ticks WHERE security_id=%s AND ts>=%s AND ts<%s ORDER BY ts", (security_id, start, end))
         return await cur.fetchall()
 
 

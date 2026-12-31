@@ -187,6 +187,16 @@ def evaluate_bar(prior: list[FootprintBar], b: FootprintBar, depth: float | None
     return _divergence(prior, b, depth, val, poc, vah) or _trapped(prior, b, depth, val, poc, vah) or _continuation(prior, b, depth, val, poc, vah, median(x.volume for x in prior))
 
 
+def _selected(sig: dict, last3: list[FootprintBar], cfg: OFConfig) -> bool:
+    """Optional stricter selection (both off by default): drop the reversal setups, and require 3-candle delta momentum on the trade's side."""
+    if not cfg.reversal_setups and not sig["setup"].startswith(("breakout", "continuation")):
+        return False
+    if cfg.min_momentum > 0:
+        vol = sum(x.volume for x in last3)
+        return vol > 0 and sig["side"] * sum(x.delta for x in last3) / vol >= cfg.min_momentum
+    return True
+
+
 def _hhmm(ts: float) -> str:
     t = time.gmtime(ts + 19800)
     return f"{t.tm_hour:02d}:{t.tm_min:02d}"
@@ -271,6 +281,8 @@ def run(dicts: list[dict], row: float, tf: int, cfg: OFConfig, now: float, sessi
         if b.start + tf > now or (_hhmm(b.start) < warm_until or i < max(3, WARMUP_SEC // tf // 2) if warm_until else b.start - bars[0].start < WARMUP_SEC) or _hhmm(b.start + tf) >= no_new:
             continue
         sig = evaluate_bar(bars[:i], b, dicts[i].get("depth"), cfg)
+        if sig and not _selected(sig, bars[max(0, i - 2):i + 1], cfg):
+            sig = None
         if sig:
             open_ = {**sig, "result": "open", "r": 0.0, "stop0": sig["stop"], "trail": trail and sig["setup"].startswith("continuation"), "best": 0.0, "warn": []}
             out.append(open_)

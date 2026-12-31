@@ -323,3 +323,14 @@ def test_quote_requests_are_spaced_so_dhan_does_not_answer_429(monkeypatch):
         await asyncio.gather(dhan.ltp("C", "t", {("NSE_FNO", "1")}), dhan.ltp("C", "t", {("NSE_FNO", "1")}))
     asyncio.run(go())
     assert len(times) == 2 and times[1] - times[0] >= 0.19
+
+
+def test_a_signal_blocked_for_poor_data_is_not_entered():
+    tr, _ = trader()
+    io = FakeIO()
+    blocked = sig()
+    blocked["NIFTY"]["signals"][0]["blocked"] = "market feed stale"
+    run(tr.step(CFG, blocked, io, NOW, 300))
+    assert tr.trades == {}
+    run(tr.step(CFG, sig(), io, NOW + 5, 300))                                         # the same signal without the block is entered
+    assert len(tr.trades) == 1

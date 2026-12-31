@@ -236,3 +236,17 @@ def test_an_opposite_reversal_setup_warns_a_running_trade():
     flow2 = dict(bar(20, 89, 90, 88, 89.5, {88: [5, 70], 89: [5, 70], 90: [5, 20]}), cvd=-80)   # two candles of aggressive buying against the short
     [t] = auction.run(prior + [cont, flow1, flow2], 1.0, 300, CFG, now=10**9)
     assert t["side"] == -1 and any(w["why"].startswith("two candles of aggressive buying") for w in t["warn"])
+
+
+def test_stricter_selection_is_off_by_default_and_drops_reversal_setups_or_weak_momentum():
+    levels = {100: [1, 1], **{p: [10, 10] for p in range(101, 108)}, 108: [20, 20], 109: [10, 10], 110: [1, 1]}
+    balance = [bar(i, 106, 110, 100, 106, levels) for i in range(12)]
+    absorbed = bar(12, 104, 104, 101, 104, {101: [60, 10], 102: [40, 10], 103: [20, 10], 104: [5, 15]})
+    go = lambda cfg, bars: auction.run(bars, 1.0, 300, cfg, now=10**9)
+    assert [s["setup"] for s in go(CFG, balance + [absorbed])] == ["absorption at value edge"]
+    assert go(OFConfig(stack=2, reversal_setups=False), balance + [absorbed]) == []        # a reversal setup is dropped
+
+    breakout = bar(12, 103, 107, 103, 107, {103: [1, 5], 104: [2, 30], 105: [3, 60], 106: [2, 70], 107: [1, 40]})
+    strong = OFConfig(stack=2, reversal_setups=False, min_momentum=0.30)
+    assert [s["setup"] for s in go(strong, BALANCE + [breakout])] == ["breakout from value"]   # delta 191 of 215 lots: kept
+    assert go(OFConfig(stack=2, min_momentum=0.95), BALANCE + [breakout]) == []                # last 3 candles: not enough on the buy side
