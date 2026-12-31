@@ -47,6 +47,7 @@ DDL = [
         ADD COLUMN IF NOT EXISTS prev_ts DOUBLE NULL""",
     "ALTER TABLE signal_checks ADD COLUMN IF NOT EXISTS rule VARCHAR(8)",
     "ALTER TABLE signal_checks ADD COLUMN IF NOT EXISTS note VARCHAR(255)",
+    "ALTER TABLE signal_checks ADD COLUMN IF NOT EXISTS model_action VARCHAR(4)",   # NULL = older row, where action holds the model's answer
 ]
 
 
@@ -161,18 +162,20 @@ async def save_check(security_id: str, t: float, r: dict):
     if not _pool:
         raise RuntimeError("database not connected")
     async with _pool.acquire() as c, c.cursor() as cur:
-        await cur.execute("REPLACE INTO signal_checks (security_id,t,action,reasoning,verdict,model,ms,rule,note) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                          (security_id, t, r["action"], r["reasoning"], r["verdict"], r["model"], r["ms"], r["rule"], r["note"]))
+        await cur.execute("REPLACE INTO signal_checks (security_id,t,action,reasoning,verdict,model,ms,rule,note,model_action) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                          (security_id, t, r["action"], r["reasoning"], r["verdict"], r["model"], r["ms"], r["rule"], r["note"], r["model_action"]))
 
 
 async def load_checks(security_id: str, start: float, end: float) -> dict:
-    """signal time -> the model's verdict, for one contract and a time range."""
+    """signal time -> the rule verdict and the model's answer, for one contract and a time range.
+    Rows from before model_action existed kept the model's answer in action; their rule action is HOLD on reject and otherwise the signal's side (None here)."""
     if not _pool:
         return {}
     async with _pool.acquire() as c, c.cursor() as cur:
-        await cur.execute("SELECT t,action,reasoning,verdict,model,ms,rule,note FROM signal_checks WHERE security_id=%s AND t>=%s AND t<%s",
+        await cur.execute("SELECT t,action,reasoning,verdict,model,ms,rule,note,model_action FROM signal_checks WHERE security_id=%s AND t>=%s AND t<%s",
                           (security_id, start, end))
-        return {t: {"action": a, "reasoning": rs, "verdict": v, "model": m, "ms": ms, "rule": rl, "note": nt} for t, a, rs, v, m, ms, rl, nt in await cur.fetchall()}
+        return {t: {"action": a if ma else "HOLD" if v == "reject" else None, "model_action": ma or a, "reasoning": rs, "verdict": v, "model": m, "ms": ms,
+                    "rule": rl, "note": nt} for t, a, rs, v, m, ms, rl, nt, ma in await cur.fetchall()}
 
 
 # ---------------- news ----------------

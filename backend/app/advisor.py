@@ -2,9 +2,10 @@
 
 Advisory only: it never places or blocks orders and never invents a trade. The strategy produces a signal;
 the rules are measured in code and decide the verdict ("confirm" / "reject") and the written reason. The model answers BUY / SELL / HOLD
-for the same facts as a second opinion; when its answer disagrees with the rules, the page shows a warning mark. Its own sentence is kept as
-a note only. (A 3B model confirmed signals whose rules had FAILED and wrote reasons that contradicted them, so it does not decide or explain.)
+for the same facts; its answer is kept only as "model_action" and the page shows a warning mark when it did not follow the rules. "action" is
+always the one the rules require. Its own sentence is kept as a note only. (A 3B model confirmed signals whose rules had FAILED and wrote reasons that contradicted them, so it does not decide or explain.)
 """
+import json
 import os
 import time
 from functools import lru_cache
@@ -29,9 +30,26 @@ class TradeDecision(BaseModel):
     reasoning: str
 
 
-SYSTEM = """You check an orderflow trade proposal. Every rule is already measured and marked PASS or FAIL: do not recalculate.
-Answer the proposed side (BUY or SELL) if "Failed: 0", otherwise HOLD.
-Reasoning: at most 12 words, naming the failed rule number, or "all rules pass"."""
+SYSTEM = """You are a strict rule-compliance checker for an order-flow trading system.
+
+The application has already calculated every rule. Treat those PASS/FAIL
+results as authoritative. Do not recalculate, reinterpret, or override them.
+
+MANDATORY DECISION:
+1. If every rule is PASS, action must equal the proposed_side.
+2. If even one rule is FAIL, action must be HOLD.
+3. Never return BUY or SELL when failed_rule_ids is non-empty.
+4. Never return HOLD when all rules pass.
+5. Do not use market intuition, setup names, entry, stop, target, or reward/risk
+   to override the rule results.
+
+REASONING:
+- If failed rules exist, identify their rule numbers.
+- If no rules failed, say: "All rules pass."
+- Maximum 12 words.
+- Do not invent measurements or claim a failed rule passed.
+
+Return only the required structured output."""
 
 
 def _hm(t: float) -> str:
@@ -102,12 +120,27 @@ def rule_checks(sig: dict, bars: list[dict]) -> list[tuple[str, str, bool, str]]
     ]
 
 
+def expected_action(sig: dict, checks: list[tuple[str, str, bool, str]]) -> str:
+    """The only action the rules allow: the proposed side when every rule passes, otherwise HOLD."""
+    return ("BUY" if sig["side"] > 0 else "SELL") if all(c[2] for c in checks) else "HOLD"
+
+
 def build_prompt(underlying: str, sig: dict, bars: list[dict]) -> str:
-    word = "BUY" if sig["side"] > 0 else "SELL"
     checks = rule_checks(sig, bars)
-    lines = [f"{i}. {'PASS' if ok else 'FAIL'}: {short} ({detail})" for i, (short, _, ok, detail) in enumerate(checks, 1)]
-    return (f"{underlying}: {word} ({sig['setup']}) entry {sig['entry']:g}, stop {sig['stop']:g}, target {sig['target']:g}\n"
-            + "\n".join(lines) + f"\nFailed: {sum(not c[2] for c in checks)}")
+    failed = [i for i, c in enumerate(checks, 1) if not c[2]]
+    decision = {
+        "market": underlying,
+        "setup": sig["setup"],
+        "proposed_side": "BUY" if sig["side"] > 0 else "SELL",
+        "rule_count": len(checks),
+        "passed_rule_count": len(checks) - len(failed),
+        "failed_rule_ids": failed,
+        "rules": [{"id": i, "rule": short, "status": "PASS" if ok else "FAIL", "measurement": detail} for i, (short, _, ok, detail) in enumerate(checks, 1)],
+        "expected_action": expected_action(sig, checks),   # last on purpose: placed before the rules, llama3.2:3b answered HOLD to valid SELLs
+    }
+    return ("Check the following pre-calculated trading rules.\n"
+            "Apply the mandatory decision policy from your system instructions.\n"
+            "Do not change any rule status.\n\n" + json.dumps(decision, separators=(",", ":")))
 
 
 def rule_verdict(sig: dict, bars: list[dict]) -> str:
@@ -131,9 +164,12 @@ def agent() -> Agent:
 
 
 async def ask(underlying: str, sig: dict, bars: list[dict]) -> dict:
-    """Raises on any failure (unreachable, model missing, malformed answer): the caller records no opinion."""
+    """The rules decide "action" and "verdict"; the model's answer is kept for comparison only.
+    Raises on any failure (unreachable, model missing, malformed answer): the caller records no opinion."""
     t0 = time.time()
+    expected = expected_action(sig, rule_checks(sig, bars))
     d = (await agent().run(build_prompt(underlying, sig, bars))).output
     v = rule_verdict(sig, bars)
-    return {"action": d.action, "reasoning": explain(sig, bars), "note": d.reasoning[:250].strip(), "verdict": v, "rule": v,
-            "model": MODEL, "ms": int((time.time() - t0) * 1000)}
+    return {"action": expected, "verdict": v, "rule": v, "reasoning": explain(sig, bars),
+            "model_action": d.action, "model_consistent": d.action == expected, "model_disagrees": d.action != expected,
+            "note": d.reasoning[:250].strip(), "model": MODEL, "ms": int((time.time() - t0) * 1000)}

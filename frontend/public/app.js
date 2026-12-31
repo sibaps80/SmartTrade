@@ -291,10 +291,16 @@ function volumeProfile(bars, step) {
   }
   return { rows, max, lo, hi, pocK: poc, poc: poc * step, val: lo * step, vah: (hi + 1) * step };
 }
-const aiCell = (a, side) => a ? `<td title="${esc(a.model)} · ${a.ms} ms · the verdict and reason come from the measured rules; the model answered ${a.action}${a.note ? ': ' + esc(a.note) : ''}"><b class="${a.verdict === 'confirm' ? 'buy' : 'sell'}">${a.verdict === 'confirm' ? '✔ confirm' : '✖ reject'}</b>${(a.action === (side > 0 ? 'BUY' : 'SELL')) !== (a.verdict === 'confirm') ? ' <span class="sell">⚠ model disagrees</span>' : ''} <span class="hint">${esc(a.reasoning)}</span></td>` : '<td class="hint">–</td>';
+/* two cells: the rule verdict (decides) and the model's answer (comparison only) */
+const aiCell = (a, side) => {
+  if (!a) return '<td class="hint">–</td><td class="hint">–</td>';
+  const ok = a.verdict === 'confirm', expected = ok ? (side > 0 ? 'BUY' : 'SELL') : 'HOLD';
+  return `<td title="Decided by the measured rules, not by the model"><b class="${ok ? 'buy' : 'sell'}">${ok ? '✔ confirm' : '✖ reject'}</b> <span class="hint">${esc(a.reasoning)}</span></td>`
+    + `<td title="${esc(a.model)} · ${a.ms} ms · for comparison only, never used for trading">${esc(a.model_action)} ${a.model_action === expected ? '<span class="hint">✓ follows rules</span>' : `<span class="sell">⚠ rules require ${expected}</span>`}${a.note ? `<br><span class="hint">${esc(a.note)}</span>` : ''}</td>`;
+};
 const ptMark = (hit, pt) => hit ? '<b class="buy">✓</b>' : pt.stopped ? '<b class="sell">✗</b>' : '<span class="hint">…</span>';
 const ptCell = x => x.pt ? `<td title="Point targets from the entry. ✓ reached before the strategy stop, ✗ stopped first, … still open">T1 ${fmt(x.pt.t1)} ${ptMark(x.pt.hit1, x.pt)}${x.pt.t2 ? `<br>T2 ${fmt(x.pt.t2)} ${ptMark(x.pt.hit2, x.pt)}` : ''}</td>` : `<td>${fmt(x.target)}</td>`;
-const signalRows = list => `<table><tr><th>Time</th>${list[0]?.u ? '<th>Market</th>' : ''}<th>Signal</th><th>Setup</th><th>Entry</th><th>Stop</th><th>Target</th><th>Result</th><th>AI check</th></tr>${list.slice().reverse().map(x =>
+const signalRows = list => `<table><tr><th>Time</th>${list[0]?.u ? '<th>Market</th>' : ''}<th>Signal</th><th>Setup</th><th>Entry</th><th>Stop</th><th>Target</th><th>Result</th><th>Rule verdict</th><th>AI answer</th></tr>${list.slice().reverse().map(x =>
   `<tr><td>${new Date(x.t * 1000).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' })}</td>${x.u ? `<td>${x.u}</td>` : ''}<td class="${x.side > 0 ? 'buy' : 'sell'}"><b>${x.side > 0 ? 'BUY' : 'SELL'}</b></td><td>${x.setup}</td><td>${fmt(x.entry)}</td><td${x.stop0 != null && x.stop !== x.stop0 ? ` title="Started at ${fmt(x.stop0)}"` : ''}>${fmt(x.stop)}${x.stop0 != null && x.stop !== x.stop0 ? ' <span class="hint">trailing</span>' : ''}</td>${ptCell(x)}<td class="${x.r >= 0 ? 'buy' : 'sell'}">${x.result} ${x.r > 0 ? '+' : ''}${x.r}R${x.warn?.length && x.result === 'open' ? `<br><span class="sell" title="${esc(x.warn.map(w => istTime(w.t + 300) + ' ' + w.why + ' (' + w.r + 'R)').join('\n'))}">⚠ ${esc(x.warn[x.warn.length - 1].why)}</span>` : ''}</td>${aiCell(x.ai, x.side)}</tr>`).join('')}</table>`;
 const profileText = p => `POC ${fmt(p.poc)} · VAH ${fmt(p.vah)} · VAL ${fmt(p.val)}`;
 /* histogram against the right edge (rows inside the value area darker) + POC / VAH / VAL lines */
