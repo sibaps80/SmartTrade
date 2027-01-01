@@ -1,9 +1,14 @@
-"""Stock scanner: a fresh cross of the smoothed RSI on the last closed candle, over every NSE stock that has futures. It only lists; it never trades.
+"""Stock scanner: where the smoothed RSI of every NSE stock that has futures stands on its last closed candle. It only lists; it never trades.
 
   rsi       RSI(9) of the close
   price     EMA(3) of the RSI   (the script's green "Price" line)
   strength  WMA(21) of the RSI  (the script's red "Strength" line)
-  BUY       price crosses above strength with RSI above 50;  SELL  price crosses below strength with RSI below 50
+  ENTRY     all three are above 50 (BUY) or below 50 (SELL) on this close and were not on the one before
+  HOLD      an earlier entry whose three lines are all still on that side
+  WATCH     price is beyond strength with the RSI on the same side of 50, but the three are not all there yet
+  NONE      anything else
+
+It runs by itself after each candle closes (SLOTS) and on request. Entries are kept in the database.
 """
 import asyncio
 import time
@@ -11,7 +16,7 @@ import time
 import httpx
 import pandas as pd
 
-from . import instruments
+from . import db, instruments, tokenstore
 from .brokers import dhan as dhan_api
 from .indicators import ema, rsi, wma
 
@@ -20,21 +25,39 @@ CLOSE = 15 * 3600 + 40 * 60      # IST second of the day when the day's candles 
 GAP = 0.25                       # seconds between requests: Dhan allows 5 data requests a second
 LOOKBACK = {"D": 300, "60": 89}  # calendar days of candles (Dhan gives at most 90 days of intraday per request)
 
+RECENT = 35                      # candles looked back for entries, so hours missed while the app was down are filled in later
+SLOTS = {"60": [h * 3600 + 17 * 60 for h in range(10, 16)] + [CLOSE + 120],   # IST second of the day: two minutes after each hourly candle
+         "D": [9 * 3600 + 5 * 60, CLOSE + 120]}                               # after the close (provisional), and next morning with the official close
+RETRY = 600                      # seconds before a scan that failed as a whole is tried again
+
 STATE: dict[str, dict] = {}      # timeframe -> the latest scan
 _task: asyncio.Task | None = None
 
 
-def cross(close: list[float]) -> dict | None:
-    """The signal on the last of these closes, or None."""
-    r = rsi(pd.Series(close, dtype=float), 9)
+def analyse(cs: list[tuple]) -> tuple[dict, list[dict]] | None:
+    """(where the last of these (time, close) candles stands, the entries among the last RECENT ones); None with too little history."""
+    close = pd.Series([c for _, c in cs], dtype=float)
+    r = rsi(close, 9)
     price, strength = ema(r, 3), wma(r, 21)
-    if len(close) < 2 or pd.isna(strength.iloc[-2]):
+    if len(cs) < 2 or pd.isna(strength.iloc[-2]):
         return None
-    now, before = price.iloc[-1] - strength.iloc[-1], price.iloc[-2] - strength.iloc[-2]
-    side = 1 if now > 0 >= before and r.iloc[-1] > 50 else -1 if now < 0 <= before and r.iloc[-1] < 50 else 0
-    if not side:
-        return None
-    return {"side": side, "close": close[-1], "rsi": round(float(r.iloc[-1]), 1), "price": round(float(price.iloc[-1]), 1), "strength": round(float(strength.iloc[-1]), 1)}
+    lines = pd.concat([r, price, strength], axis=1)
+    state = ((lines > 50).all(axis=1).astype(int) - (lines < 50).all(axis=1).astype(int)).tolist()
+    at = lambda i: {"t": cs[i][0], "close": cs[i][1], "rsi": round(float(r.iloc[i]), 1), "price": round(float(price.iloc[i]), 1), "strength": round(float(strength.iloc[i]), 1)}
+    n = len(cs)
+    entries = [{**at(i), "side": state[i]} for i in range(max(1, n - RECENT), n) if state[i] and state[i] != state[i - 1] and not pd.isna(strength.iloc[i - 1])]
+    row = {**at(-1), "side": state[-1], "status": "NONE", "since": None, "since_close": None}
+    if state[-1]:
+        i = n - 1
+        while i and state[i - 1] == state[-1]:
+            i -= 1
+        row.update(status="ENTRY" if i == n - 1 else "HOLD", since=cs[i][0], since_close=cs[i][1])
+    else:
+        ahead = price.iloc[-1] - strength.iloc[-1]
+        side = 1 if ahead > 0 and r.iloc[-1] > 50 else -1 if ahead < 0 and r.iloc[-1] < 50 else 0
+        if side:
+            row.update(side=side, status="WATCH")
+    return row, entries
 
 
 def closed_hours(candles: list[tuple], now: float) -> list[tuple]:
@@ -72,18 +95,18 @@ async def _scan(token: str, tf: str, st: dict):
     try:
         stocks = await instruments.fno_stocks()
         st["total"] = len(stocks)
-        found = []
+        rows, entries, provisional = [], [], False
         for s in stocks:
             for attempt in (1, 2):
                 try:
                     cs, prov = await candles(token, s["sid"], tf, st["started"])
                     if not cs:
                         raise RuntimeError("no candles")
-                    st["candle"] = max(st["candle"] or 0, cs[-1][0])
-                    st["provisional"] = st["provisional"] or prov
-                    hit = cross([c for _, c in cs])
-                    if hit:
-                        found.append({"symbol": s["symbol"], "t": cs[-1][0], **hit})
+                    provisional = provisional or prov
+                    res = analyse(cs)
+                    if res:
+                        rows.append({"symbol": s["symbol"], **res[0]})
+                        entries += [{"symbol": s["symbol"], **e, "provisional": prov and e["t"] == cs[-1][0]} for e in res[1]]
                     break
                 except httpx.HTTPStatusError as e:
                     code = e.response.status_code
@@ -98,17 +121,56 @@ async def _scan(token: str, tf: str, st: dict):
                     st["failed"].append(f"{s['symbol']} ({type(e).__name__})")
                     break
             st["done"] += 1
-        st["rows"] = sorted((x for x in found if x["t"] == st["candle"]), key=lambda x: (-x["side"], x["symbol"]))   # a halted stock's older candle is not fresh
+        if not rows:
+            raise RuntimeError("no stock returned usable candles")
+        st.update(rows=rows, candle=max(x["t"] for x in rows), provisional=provisional, ok=st["started"], scanned=time.time())
     except Exception as e:  # noqa: BLE001
         st["error"] = str(e)[:200]
     st["finished"] = time.time()
+    if st["error"]:
+        print(f"scanner {tf}: {st['error']}", flush=True)
+        return
+    print(f"scanner {tf}: {len(rows)} stocks, {sum(x['status'] == 'ENTRY' and x['t'] == st['candle'] for x in rows)} new entries, {len(st['failed'])} without data", flush=True)
+    try:
+        await db.save_scan(tf, st, entries)
+    except Exception as e:  # noqa: BLE001  the page still shows this scan
+        print("scanner save:", type(e).__name__, e, flush=True)
 
 
 def start(token: str, tf: str) -> bool:
-    """Starts a scan in the background; False when one is already running."""
+    """Starts a scan in the background; False when one is already running. The previous result stays on show until this one is complete."""
     global _task
     if _task and not _task.done():
         return False
-    STATE[tf] = {"tf": tf, "started": time.time(), "finished": None, "total": 0, "done": 0, "candle": None, "provisional": False, "rows": [], "failed": [], "error": None}
+    old = STATE.get(tf) or {"rows": [], "candle": None, "provisional": False, "ok": 0, "scanned": None}
+    STATE[tf] = {**old, "tf": tf, "started": time.time(), "finished": None, "total": 0, "done": 0, "failed": [], "error": None}
     _task = asyncio.create_task(_scan(token, tf, STATE[tf]))
     return True
+
+
+def last_slot(tf: str, now: float) -> float:
+    """The latest time at or before now when a scan was due (Monday to Friday)."""
+    day = _today(now)
+    while True:
+        past = [day + x for x in SLOTS[tf] if day + x <= now]
+        if past and time.gmtime(day + IST).tm_wday < 5:
+            return past[-1]
+        day -= DAY
+
+
+def due(tf: str, now: float) -> bool:
+    st = STATE.get(tf)
+    return not st or (st["ok"] < last_slot(tf, now) and not (st["error"] and now - st["started"] < RETRY))
+
+
+async def loop():
+    """Also catches up after a restart or a late login: a slot counts as done only once a scan started after it has succeeded."""
+    while True:
+        try:
+            login = tokenstore.load()
+            for tf in SLOTS:
+                if login and due(tf, time.time()):
+                    start(login["token"], tf)
+        except Exception as e:  # noqa: BLE001
+            print("scanner:", type(e).__name__, e, flush=True)
+        await asyncio.sleep(20)

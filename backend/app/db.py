@@ -41,6 +41,10 @@ DDL = [
         error VARCHAR(255), etag VARCHAR(255), last_modified VARCHAR(80), items INT DEFAULT 0, new_total INT DEFAULT 0, fails INT DEFAULT 0)""",
     """CREATE TABLE IF NOT EXISTS opt_trades (
         u VARCHAR(16) NOT NULL, t DOUBLE NOT NULL, state VARCHAR(12) NOT NULL, doc JSON NOT NULL, PRIMARY KEY (u, t))""",
+    """CREATE TABLE IF NOT EXISTS scan_entries (
+        tf VARCHAR(3) NOT NULL, symbol VARCHAR(32) NOT NULL, t DOUBLE NOT NULL, side TINYINT NOT NULL, close DOUBLE, rsi DOUBLE, price DOUBLE, strength DOUBLE,
+        provisional BOOLEAN NOT NULL DEFAULT 0, PRIMARY KEY (tf, symbol, t), KEY (tf, t))""",
+    "CREATE TABLE IF NOT EXISTS scan_state (tf VARCHAR(3) PRIMARY KEY, doc JSON NOT NULL)",
     # what each tick row can claim (see quality.py); rows recorded before these columns existed hold NULL = unknown
     """ALTER TABLE ticks ADD COLUMN IF NOT EXISTS kind CHAR(1) NULL, ADD COLUMN IF NOT EXISTS vq INT NULL, ADD COLUMN IF NOT EXISTS conf TINYINT UNSIGNED NULL,
         ADD COLUMN IF NOT EXISTS exch_ts BIGINT NULL, ADD COLUMN IF NOT EXISTS seq BIGINT NULL, ADD COLUMN IF NOT EXISTS cum_vol BIGINT NULL,
@@ -244,3 +248,34 @@ async def opt_load(since: float) -> list[dict]:
     async with _pool.acquire() as c, c.cursor() as cur:
         await cur.execute("SELECT doc FROM opt_trades WHERE t>=%s ORDER BY t", (since,))
         return [json.loads(d) for (d,) in await cur.fetchall()]
+
+
+# ---------------- stock scanner ----------------
+async def save_scan(tf: str, st: dict, entries: list[dict]):
+    """Keeps the latest result and adds new entries. A recorded entry never changes, except a provisional one: it is judged again once its candle is final."""
+    if not _pool:
+        return
+    import json
+    async with _pool.acquire() as c, c.cursor() as cur:
+        await cur.execute("REPLACE INTO scan_state VALUES (%s,%s)", (tf, json.dumps(st)))
+        await cur.executemany("DELETE FROM scan_entries WHERE tf=%s AND symbol=%s AND provisional AND t<=%s", [(tf, r["symbol"], r["t"]) for r in st["rows"]])
+        if entries:
+            await cur.executemany("INSERT IGNORE INTO scan_entries (tf,symbol,t,side,close,rsi,price,strength,provisional) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                                  [(tf, e["symbol"], e["t"], e["side"], e["close"], e["rsi"], e["price"], e["strength"], e["provisional"]) for e in entries])
+
+
+async def load_scans() -> dict:
+    if not _pool:
+        return {}
+    import json
+    async with _pool.acquire() as c, c.cursor() as cur:
+        await cur.execute("SELECT tf,doc FROM scan_state")
+        return {tf: json.loads(d) for tf, d in await cur.fetchall()}
+
+
+async def scan_entries(tf: str, since: float) -> list[dict]:
+    if not _pool:
+        return []
+    async with _pool.acquire() as c, c.cursor(aiomysql.DictCursor) as cur:
+        await cur.execute("SELECT symbol,t,side,close,rsi,price,strength,provisional FROM scan_entries WHERE tf=%s AND t>=%s ORDER BY t DESC, symbol", (tf, since))
+        return await cur.fetchall()

@@ -36,6 +36,8 @@ async def _startup():
     await db.init()
     app.state.auto = asyncio.create_task(auto_start_loop())
     app.state.scan = asyncio.create_task(scan_loop())
+    scanner.STATE.update(await db.load_scans())
+    app.state.scanner = asyncio.create_task(scanner.loop())
     app.state.news = asyncio.create_task(news_collector.loop())
     options.load(await db.opt_load(time.time() - 2 * 86400))
     app.state.restore = asyncio.create_task(restore_login())
@@ -649,6 +651,11 @@ async def history_bars(security_id: str, day: str, tf: int = 300, row: float = 1
 @app.get("/api/scanner")
 async def scan_result(tf: str = "D", s: dict = Depends(session)):
     return scanner.STATE.get(tf)
+
+
+@app.get("/api/scanner/history")
+async def scan_history(tf: str = "D", days: int = 7, s: dict = Depends(session)):
+    return await db.scan_entries(tf, time.time() - days * 86400)
 
 
 @app.post("/api/scanner")

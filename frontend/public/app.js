@@ -141,35 +141,60 @@ async function newsView() {
   load();
 }
 
-/* ---------------- scanner: fresh RSI crosses on F&O stocks ---------------- */
+/* ---------------- scanner: where RSI, Price and Strength of every F&O stock stand, and the entries so far ---------------- */
 let scanTimer;
 async function scannerView() {
   $('#main').innerHTML = `<div class="card"><div class="row">
-    <div><label>Candles</label><select id="stf"><option value="D">Daily</option><option value="60">Hourly</option></select></div>
-    <div><label>&nbsp;</label><button class="btn sm" id="srun">Scan F&amp;O stocks</button></div></div>
-    <div class="hint">BUY: Price (EMA 3 of RSI 9) crosses above Strength (WMA 21 of RSI 9) with RSI above 50. SELL: crosses below with RSI below 50. Only crosses on the last closed candle are listed. This is a list to study, not tested trade advice; nothing is traded.</div>
-    <div class="err" id="scerr"></div><div class="hint" id="sinfo"></div><div id="slist" style="overflow:auto"></div></div>`;
-  $('#stf').value = localStorage.scanTf || 'D';
-  const load = async () => {
-    if (!$('#slist')) return clearInterval(scanTimer);
-    const tf = $('#stf').value;
-    let r;
-    try { r = await api(`/scanner?tf=${tf}`); } catch (e) { $('#scerr').textContent = e.message; return; }
-    if (!$('#slist') || tf !== $('#stf').value) return;
-    const busy = r && !r.finished;
-    if (!busy) clearInterval(scanTimer);
-    $('#srun').disabled = busy;
+    <div><label>Candles</label><select id="stf"><option value="60">Hourly</option><option value="D">Daily</option></select></div>
+    <div><label>Show</label><select id="sst"><option value="ENTRY">New entries</option><option value="WATCH">Watch</option><option value="HOLD">Hold</option><option value="">All stocks</option></select></div>
+    <div><label>Stock</label><input id="sq" placeholder="all"></div>
+    <div><label>&nbsp;</label><button class="btn sm" id="srun">Scan now</button></div></div>
+    <div class="hint"><b>ENTRY</b>: RSI 9, Price (EMA 3 of RSI) and Strength (WMA 21 of RSI) all closed above 50 (BUY) or below 50 (SELL), and did not on the candle before. <b>HOLD</b>: an earlier entry with all three still on that side. <b>WATCH</b>: Price is beyond Strength and RSI is on the same side of 50, but not all three yet. Scans run by themselves two minutes after each hourly candle; daily at 15:42 and 09:05. This is a list to study, not tested trade advice; nothing is traded.</div>
+    <div class="err" id="scerr"></div><div class="hint" id="sinfo"></div><div id="slist" style="overflow:auto;max-height:560px"></div></div>
+    <div class="card" style="margin-top:16px"><h3>Entry history</h3><div class="hint" id="shinfo"></div><div id="shist" style="overflow:auto;max-height:560px"></div></div>`;
+  $('#stf').value = localStorage.scanTf || '60';
+  $('#sst').value = localStorage.scanShow ?? 'ENTRY';
+  let r = null, hist = [], histOf = '';
+  const side = x => x.side > 0 ? 'BUY' : 'SELL', cls = x => x.side > 0 ? 'buy' : 'sell';
+  const draw = () => {
+    const tf = $('#stf').value, show = $('#sst').value, q = $('#sq').value.trim().toUpperCase();
+    const when = t => new Date((tf === 'D' ? t : Math.min(t + 3600, Math.floor((t + 19800) / 86400) * 86400 + 36000)) * 1000).toLocaleString('en-IN', { day: '2-digit', month: 'short', ...(tf === 'D' ? {} : { hour: '2-digit', minute: '2-digit', hour12: false }), timeZone: 'Asia/Kolkata' });   // hourly: the time the candle closed, 15:30 at the latest
+    const busy = r && !r.finished, rows = r?.rows || [];
+    $('#srun').disabled = !!busy;
     $('#scerr').textContent = r?.error || '';
-    const when = t => new Date(t * 1000).toLocaleString('en-IN', { day: '2-digit', month: 'short', ...(tf === 'D' ? {} : { hour: '2-digit', minute: '2-digit', hour12: false }), timeZone: 'Asia/Kolkata' });
-    $('#sinfo').innerHTML = !r ? 'Not scanned yet.' : busy ? `Scanning… ${r.done} of ${r.total || '?'} stocks` :
-      `${r.rows.length} of ${r.total} stocks · candle ${r.candle ? when(r.candle) : '–'} · scanned at ${istTime(r.finished)}${r.provisional ? ' · <span class="sell">today\'s close is the last trade, not the official close: scan again tomorrow morning to confirm</span>' : ''}${r.failed.length ? ` · <span class="sell" title="${esc(r.failed.join(', '))}">${r.failed.length} stocks without data</span>` : ''}`;
-    $('#slist').innerHTML = r?.rows.length ? `<table><tr><th>Stock</th><th>Signal</th><th>Close</th><th>RSI</th><th>Price</th><th>Strength</th></tr>${r.rows.map(x =>
-      `<tr><td>${esc(x.symbol)}</td><td class="${x.side > 0 ? 'buy' : 'sell'}"><b>${x.side > 0 ? 'BUY' : 'SELL'}</b></td><td>${fmt(x.close)}</td><td>${fmt(x.rsi, 1)}</td><td>${fmt(x.price, 1)}</td><td>${fmt(x.strength, 1)}</td></tr>`).join('')}</table>` : '';
+    const fresh = x => x.status !== 'ENTRY' || x.t === r.candle, n = s => rows.filter(x => x.status === s && fresh(x)).length;
+    $('#sinfo').innerHTML = (busy ? `Scanning… ${r.done} of ${r.total || '?'} stocks. ` : '') + (!rows.length ? (busy ? '' : 'Not scanned yet.') :
+      `Candle closed ${when(r.candle)} · scanned at ${istTime(r.scanned)} · ${n('ENTRY')} new entries, ${n('WATCH')} watch, ${n('HOLD')} hold, ${rows.length} stocks${r.provisional ? ' · <span class="sell">today\'s close is the last trade, not the official close: the 09:05 scan next trading day confirms it</span>' : ''}${r.failed.length ? ` · <span class="sell" title="${esc(r.failed.join(', '))}">${r.failed.length} stocks without data</span>` : ''}`);
+    const order = { ENTRY: 0, WATCH: 1, HOLD: 2, NONE: 3 };
+    const list = rows.filter(x => (!show || (x.status === show && fresh(x))) && x.symbol.includes(q)).sort((a, b) => order[a.status] - order[b.status] || b.side - a.side || (b.since || 0) - (a.since || 0) || a.symbol.localeCompare(b.symbol));
+    $('#slist').innerHTML = list.length ? `<table><tr><th>Stock</th><th>Status</th><th>Since</th><th>Entry close</th><th>Close</th><th>RSI</th><th>Price</th><th>Strength</th></tr>${list.map(x =>
+      `<tr><td>${esc(x.symbol)}${x.t < r.candle ? ` <span class="hint">(last candle ${when(x.t)})</span>` : ''}</td><td class="${x.side ? cls(x) : ''}"><b>${x.side ? side(x) + ' ' + x.status : '–'}</b></td><td>${x.since ? when(x.since) : '–'}</td><td>${fmt(x.since_close)}</td><td>${fmt(x.close)}</td><td>${fmt(x.rsi, 1)}</td><td>${fmt(x.price, 1)}</td><td>${fmt(x.strength, 1)}</td></tr>`).join('')}</table>` : rows.length ? '<div class="hint">No stock matches.</div>' : '';
+    const now = Object.fromEntries(rows.map(x => [x.symbol, x])), past = hist.filter(e => e.symbol.includes(q));
+    $('#shinfo').textContent = past.length ? `${past.length} entries in the last ${tf === 'D' ? 60 : 7} days. Move: from the entry close to the latest scanned close, in the direction of the entry, before costs. It is not the result of a trade.` : 'No entries recorded yet.';
+    $('#shist').innerHTML = past.length ? `<table><tr><th>Stock</th><th>Candle closed</th><th>Entry</th><th>Entry close</th><th>Latest close</th><th>Move</th><th>All three lines</th></tr>${past.map(e => {
+      const c = now[e.symbol], m = c ? (c.close / e.close - 1) * 100 * e.side || 0 : null;
+      return `<tr><td>${esc(e.symbol)}</td><td>${when(e.t)}${e.provisional ? ' <span class="sell" title="based on the last trade, not the official close">?</span>' : ''}</td><td class="${cls(e)}"><b>${side(e)}</b></td><td>${fmt(e.close)}</td><td>${fmt(c?.close)}</td><td class="${m > 0 ? 'buy' : m < 0 ? 'sell' : ''}">${m == null ? '–' : fmt(m) + '%'}</td><td>${!c ? '–' : c.since === e.t ? 'still on' : 'ended'}</td></tr>`; }).join('')}</table>` : '';
   };
-  const watch = () => { clearInterval(scanTimer); scanTimer = setInterval(load, 2000); return load(); };
-  $('#stf').onchange = () => { localStorage.scanTf = $('#stf').value; watch(); };
-  $('#srun').onclick = async () => { try { await api(`/scanner?tf=${$('#stf').value}`, 'POST'); watch(); } catch (e) { $('#scerr').textContent = e.message; } };
-  watch();
+  const load = async () => {
+    clearTimeout(scanTimer);
+    if (!$('#slist')) return;
+    const tf = $('#stf').value;
+    try {
+      const x = await api(`/scanner?tf=${tf}`), of = `${tf} ${x?.finished}`;
+      const h = (!x || x.finished) && of !== histOf ? await api(`/scanner/history?tf=${tf}&days=${tf === 'D' ? 60 : 7}`) : null;
+      if (!$('#slist') || tf !== $('#stf').value) return;
+      r = x;
+      if (h) { hist = h; histOf = of; }
+      draw();
+    } catch (e) { if ($('#scerr')) $('#scerr').textContent = e.message; }
+    clearTimeout(scanTimer);
+    scanTimer = setTimeout(load, r && !r.finished ? 2000 : 30000);
+  };
+  $('#stf').onchange = () => { localStorage.scanTf = $('#stf').value; r = null; hist = []; histOf = ''; draw(); load(); };
+  $('#sst').onchange = () => { localStorage.scanShow = $('#sst').value; draw(); };
+  $('#sq').oninput = draw;
+  $('#srun').onclick = async () => { try { await api(`/scanner?tf=${$('#stf').value}`, 'POST'); load(); } catch (e) { $('#scerr').textContent = e.message; } };
+  load();
 }
 
 /* ---------------- settings: engine, strategy settings, order log ---------------- */
