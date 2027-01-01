@@ -47,6 +47,8 @@ DDL = [
     "CREATE TABLE IF NOT EXISTS scan_state (tf VARCHAR(3) PRIMARY KEY, doc JSON NOT NULL)",
     """CREATE TABLE IF NOT EXISTS scan_trades (
         tf VARCHAR(3) NOT NULL, symbol VARCHAR(32) NOT NULL, t DOUBLE NOT NULL, final BOOLEAN NOT NULL, doc JSON NOT NULL, PRIMARY KEY (tf, symbol, t))""",
+    "ALTER TABLE scan_entries ADD COLUMN IF NOT EXISTS kind VARCHAR(5) NOT NULL DEFAULT 'ENTRY'",
+    "ALTER TABLE scan_entries ADD COLUMN IF NOT EXISTS kavach BOOLEAN NOT NULL DEFAULT 0",
     # what each tick row can claim (see quality.py); rows recorded before these columns existed hold NULL = unknown
     """ALTER TABLE ticks ADD COLUMN IF NOT EXISTS kind CHAR(1) NULL, ADD COLUMN IF NOT EXISTS vq INT NULL, ADD COLUMN IF NOT EXISTS conf TINYINT UNSIGNED NULL,
         ADD COLUMN IF NOT EXISTS exch_ts BIGINT NULL, ADD COLUMN IF NOT EXISTS seq BIGINT NULL, ADD COLUMN IF NOT EXISTS cum_vol BIGINT NULL,
@@ -254,7 +256,7 @@ async def opt_load(since: float) -> list[dict]:
 
 # ---------------- stock scanner ----------------
 async def save_scan(tf: str, st: dict, entries: list[dict], trades: dict[str, list[dict]]):
-    """Keeps the latest result and adds new entries. A recorded entry never changes, except a provisional one: it is judged again once its candle is final.
+    """Keeps the latest result and adds new entries. A recorded entry keeps its values (only the KAVACH mark is refreshed), except a provisional one: it is judged again once its candle is final.
     Paper trades (by their key, kept in the tf column) that are not final are replaced by what this scan found."""
     if not _pool:
         return
@@ -263,8 +265,9 @@ async def save_scan(tf: str, st: dict, entries: list[dict], trades: dict[str, li
         await cur.execute("REPLACE INTO scan_state VALUES (%s,%s)", (tf, json.dumps(st)))
         await cur.executemany("DELETE FROM scan_entries WHERE tf=%s AND symbol=%s AND provisional AND t<=%s", [(tf, r["symbol"], r["t"]) for r in st["rows"]])
         if entries:
-            await cur.executemany("INSERT IGNORE INTO scan_entries (tf,symbol,t,side,close,rsi,price,strength,provisional) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                                  [(tf, e["symbol"], e["t"], e["side"], e["close"], e["rsi"], e["price"], e["strength"], e["provisional"]) for e in entries])
+            await cur.executemany("INSERT INTO scan_entries (tf,symbol,t,side,close,rsi,price,strength,provisional,kind,kavach) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
+                                  "ON DUPLICATE KEY UPDATE kavach=VALUES(kavach)",
+                                  [(tf, e["symbol"], e["t"], e["side"], e["close"], e["rsi"], e["price"], e["strength"], e["provisional"], e["kind"], e["kavach"]) for e in entries])
         for key, found in trades.items():
             await cur.executemany("DELETE FROM scan_trades WHERE tf=%s AND symbol=%s AND NOT final", [(key, r["symbol"]) for r in st["rows"]])
             if found:
@@ -293,5 +296,5 @@ async def scan_entries(tf: str, since: float) -> list[dict]:
     if not _pool:
         return []
     async with _pool.acquire() as c, c.cursor(aiomysql.DictCursor) as cur:
-        await cur.execute("SELECT symbol,t,side,close,rsi,price,strength,provisional FROM scan_entries WHERE tf=%s AND t>=%s ORDER BY t DESC, symbol", (tf, since))
+        await cur.execute("SELECT symbol,t,side,close,rsi,price,strength,provisional,kind,kavach FROM scan_entries WHERE tf=%s AND t>=%s ORDER BY t DESC, symbol", (tf, since))
         return await cur.fetchall()

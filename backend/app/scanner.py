@@ -7,15 +7,20 @@ It never sends an order.
   angle     between the rsi and the strength line, in degrees, from their average move over 3 candles at a fixed chart scale (SCALE)
   ENTRY     the lines fan out from low: rsi > price > strength, rsi and price above 50, strength below 50 but rising, the gap between rsi and strength
             widening, angle at least ANGLE. Only the first such candle since the rsi went above 50
+  EARLY     the same, but price is not above 50 yet: the average lags when the rsi jumps. An ENTRY may or may not follow
   HOLD      rsi has stayed above 50 since an entry, or all three are above 50
-  WATCH     price above strength and strength below 50, without an entry yet
+  WATCH     price above strength and strength below 50, without a signal on this candle
   NONE      anything else
 
-Paper trades: every entry from PAPER_FROM on is bought at the next candle's open and sold at the target, at the low of the candle before the entry, or at the
-close of candle HOLD_DAYS. Each of TARGETS is followed on its own, one trade at a time per stock. They are worked out again from the candles on every scan until their exit candle is final.
+An ENTRY is marked (kavach) when KAVACH, with the script's default settings on the same daily candles, gives its BULLISH signal that day. The mark is for
+information: it changes no signal and no trade.
+
+Paper trades: every ENTRY and EARLY from PAPER_FROM on is bought at the next candle's open and sold at the target, at the low of the candle before the signal, or at the
+close of candle HOLD_DAYS. Each kind of signal and each of TARGETS is followed on its own, one trade at a time per stock. They are worked out again from the candles on every scan until their exit candle is final.
 It runs by itself twice a trading day (SLOTS) and on request. Entries and trades are kept in the database.
 """
 import asyncio
+import calendar
 import math
 import time
 
@@ -25,6 +30,7 @@ import pandas as pd
 from . import db, instruments, tokenstore
 from .brokers import dhan as dhan_api
 from .indicators import ema, rsi, wma
+from .orderflow import kavach
 
 IST, DAY = 19800, 86400
 CLOSE = 15 * 3600 + 40 * 60      # IST second of the day when the day's candles are final (session and closing auction over)
@@ -46,8 +52,8 @@ STATE: dict[str, dict] = {}      # KEY -> the latest scan
 _task: asyncio.Task | None = None
 
 
-def analyse(cs: list[tuple]) -> tuple[dict, list[dict], list[bool]] | None:
-    """(where the last of these (time, open, high, low, close) candles stands, the entries among the last RECENT ones, entry or not for every candle);
+def analyse(cs: list[tuple]) -> tuple[dict, list[dict], dict[str, list[bool]]] | None:
+    """(where the last of these (time, open, high, low, close) candles stands, the signals among the last RECENT ones, for each kind of signal: given or not on every candle);
     None with too little history."""
     close = pd.Series([c[4] for c in cs], dtype=float)
     r = rsi(close, 9)
@@ -56,30 +62,38 @@ def analyse(cs: list[tuple]) -> tuple[dict, list[dict], list[bool]] | None:
         return None
     gap, slope = r - strength, lambda x: ((x - x.shift(3)) / 3 * SCALE).map(math.atan).map(math.degrees)
     angle = slope(r) - slope(strength)
-    fan = (r > price) & (price > strength) & (price > 50) & (strength < 50) & (strength > strength.shift()) & (gap > gap.shift()) & (angle >= ANGLE)
-    entry = (fan & (fan.groupby((r <= 50).cumsum()).cumsum() == 1)).tolist()     # the first one since the rsi went above 50
+    fan = (r > 50) & (r > price) & (price > strength) & (strength < 50) & (strength > strength.shift()) & (gap > gap.shift()) & (angle >= ANGLE)
+    run = (r <= 50).cumsum()     # only the first one since the rsi went above 50 counts
+    first = lambda x: x & (x.groupby(run).cumsum() == 1)
+    signals = {"ENTRY": first(fan & (price > 50)).tolist(), "EARLY": (first(fan) & (price <= 50)).tolist()}
+    entry, early = signals.values()
+    bars = [{"t": t, "o": o, "h": h, "l": l, "c": c} for t, o, h, l, c in cs]
+    bullish = {x["t"] for x in kavach.replay(bars, DAY, kavach.KavachCfg(use_time=False))[0] if x["side"] > 0}
     lines = {"rsi": r, "price": price, "strength": strength, "angle": angle}
-    at = lambda i: {"t": cs[i][0], "close": cs[i][4], **{k: round(float(x.iloc[i]), 1) if pd.notna(x.iloc[i]) else None for k, x in lines.items()}}
+    at = lambda i: {"t": cs[i][0], "close": cs[i][4], "kavach": entry[i] and cs[i][0] in bullish, **{k: round(float(x.iloc[i]), 1) if pd.notna(x.iloc[i]) else None for k, x in lines.items()}}
     n = len(cs)
     row = {**at(n - 1), "status": "NONE", "since": None, "since_close": None}
     start = n                    # where the rsi went above 50
     while start and r.iloc[start - 1] > 50:
         start -= 1
+    row["above"] = cs[start][0] if start < n else None
     since = next((i for i in range(start, n) if entry[i]), start if start < n and price.iloc[-1] > 50 and strength.iloc[-1] > 50 else None)
     if since is not None:
         row.update(status="ENTRY" if entry[-1] else "HOLD", since=cs[since][0], since_close=cs[since][4])
+    elif early[-1]:
+        row.update(status="EARLY", since=cs[-1][0], since_close=cs[-1][4])
     elif strength.iloc[-1] < 50 and price.iloc[-1] > strength.iloc[-1]:
         row["status"] = "WATCH"
-    return row, [{**at(i), "side": 1} for i in range(max(0, n - RECENT), n) if entry[i]], entry
+    return row, [{**at(i), "side": 1, "kind": k} for i in range(max(0, n - RECENT), n) for k, x in signals.items() if x[i]], signals
 
 
-def trade_key(goal: int) -> str:
-    """Marks the trades of one target in the database."""
-    return f"T{goal}"
+def trade_keys() -> dict[str, tuple[str, int]]:
+    """What marks a set of paper trades in the database -> (kind of signal, target)."""
+    return {f"{c}{g}": (k, g) for c, k in (("T", "ENTRY"), ("E", "EARLY")) for g in TARGETS}
 
 
 def trade(cs: list[tuple], i: int, goal: int) -> dict:
-    """The paper trade on the entry at candle i, as far as the candles go. A candle that touches both the stop and the target counts as the stop."""
+    """The paper trade on the signal at candle i, as far as the candles go. A candle that touches both the stop and the target counts as the stop."""
     stop = cs[i - 1][3]
     tr = {"t": cs[i][0], "goal": goal, "stop": stop, "state": "WAIT", "buy_t": None, "buy": None, "exit_t": None, "exit": None, "last": None, "pct": None, "days": 0}
     for k, (t, o, h, l, c) in enumerate(cs[i + 1:i + 1 + HOLD_DAYS], 1):
@@ -114,17 +128,18 @@ def _today(now: float) -> float:
 
 
 async def candles(token: str, sid: str, now: float, quote: dict | None) -> tuple[list[tuple], bool]:
-    """([(time, open, high, low, close)] of closed daily candles, provisional). Dhan's daily candles end with the previous day: once the session is over, today's
-    candle is taken from the stock's quote. Its close is the last price, which can still differ from the official one, so it is marked provisional."""
+    """([(time, open, high, low, close)] of closed daily candles, provisional). Dhan publishes a day's candle only some time after midnight: until then the last
+    finished day is taken from the stock's quote. Its close is the last price, which can still differ from the official one, so it is marked provisional."""
     day = lambda t: time.strftime("%Y-%m-%d", time.gmtime(t + IST))
+    over = lambda t: t < _today(now) or (now + IST) % DAY >= CLOSE     # that day's session has ended
     await asyncio.sleep(GAP)
     r = await dhan_api.daily_history(token, sid, "NSE_EQ", "EQUITY", day(now - LOOKBACK * DAY), day(now + DAY))
-    out = list(zip(*(r.get(k, []) for k in ("timestamp", "open", "high", "low", "close"))))
-    if (now + IST) % DAY < CLOSE:
-        return [x for x in out if x[0] < _today(now)], False
-    if out and out[-1][0] < _today(now) and quote and quote["last_trade_time"].startswith(time.strftime("%d/%m/%Y", time.gmtime(now + IST))):   # not on a holiday
-        q = quote["ohlc"]
-        return out + [(_today(now), q["open"], q["high"], q["low"], quote["last_price"])], True
+    out = [x for x in zip(*(r.get(k, []) for k in ("timestamp", "open", "high", "low", "close"))) if over(x[0])]
+    if out and quote:
+        traded, q = calendar.timegm(time.strptime(quote["last_trade_time"][:10], "%d/%m/%Y")) - IST, quote["ohlc"]
+        bar = (q["open"], q["high"], q["low"], quote["last_price"])
+        if out[-1][0] < traded and over(traded) and all(bar):
+            return out + [(traded, *bar)], True
     return out, False
 
 
@@ -132,15 +147,13 @@ async def _scan(login: dict, st: dict):
     try:
         todo = await instruments.fno_stocks()
         st["total"] = len(todo)
-        rows, entries, trades, provisional = [], [], {trade_key(g): [] for g in TARGETS}, False
+        rows, entries, trades, provisional = [], [], {key: [] for key in trade_keys()}, False
         after = {}                        # (trade key, stock) -> where its last finished trade ended
         for key in trades:
             for x in await db.scan_trades(key):
                 if x["final"]:
                     after[key, x["symbol"]] = max(after.get((key, x["symbol"]), 0), x["exit_t"])
-        quotes = {}
-        if (st["started"] + IST) % DAY >= CLOSE:
-            quotes = await dhan_api.day_quotes(login["client_id"], login["token"], "NSE_EQ", [s["sid"] for s in todo])
+        quotes = await dhan_api.day_quotes(login["client_id"], login["token"], "NSE_EQ", [s["sid"] for s in todo])
         refused = 0
         for last in (False, True):        # the second round asks again for the stocks that failed in the first
             failed = []
@@ -154,9 +167,9 @@ async def _scan(login: dict, st: dict):
                     if res:
                         rows.append({"symbol": s["symbol"], **res[0]})
                         entries += [{"symbol": s["symbol"], **e, "provisional": prov and e["t"] == cs[-1][0]} for e in res[1]]
-                        for g in TARGETS:
-                            key = trade_key(g)
-                            trades[key] += [{"symbol": s["symbol"], **x} for x in paper(cs, res[2], g, after.get((key, s["symbol"]), PAPER_FROM), prov)]
+                        marked = {e["t"] for e in res[1] if e["kavach"]}
+                        for key, (kind, g) in trade_keys().items():
+                            trades[key] += [{"symbol": s["symbol"], "kind": kind, "kavach": x["t"] in marked, **x} for x in paper(cs, res[2][kind], g, after.get((key, s["symbol"]), PAPER_FROM), prov)]
                     st["done"] += 1
                     refused = 0
                 except Exception as e:  # noqa: BLE001  one stock without data must not stop the scan
@@ -184,7 +197,7 @@ async def _scan(login: dict, st: dict):
     if st["error"]:
         print(f"scanner: {st['error']}", flush=True)
         return
-    print(f"scanner: {len(rows)} stocks, {sum(x['status'] == 'ENTRY' and x['t'] == st['candle'] for x in rows)} new entries, {len(failed)} without data", flush=True)
+    print(f"scanner: {len(rows)} stocks, {sum(x['status'] == 'ENTRY' and x['t'] == st['candle'] for x in rows)} new entries, {sum(x['status'] == 'EARLY' and x['t'] == st['candle'] for x in rows)} early, {len(failed)} without data", flush=True)
     try:
         await db.save_scan(KEY, st, entries, trades)
     except Exception as e:  # noqa: BLE001  the page still shows this scan
