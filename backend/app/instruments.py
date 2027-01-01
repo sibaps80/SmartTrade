@@ -14,7 +14,7 @@ URL = "https://images.dhan.co/api-data/api-scrip-master.csv"
 CACHE = os.path.join(os.environ.get("DATA_DIR", "/data"), "dhan_scrip_master.csv")
 TTL = 24 * 3600
 COLS = ["SEM_EXM_EXCH_ID", "SEM_SEGMENT", "SEM_SMST_SECURITY_ID", "SEM_INSTRUMENT_NAME", "SEM_TRADING_SYMBOL",
-        "SEM_LOT_UNITS", "SEM_EXPIRY_DATE", "SEM_TICK_SIZE", "SEM_STRIKE_PRICE", "SEM_OPTION_TYPE"]
+        "SEM_LOT_UNITS", "SEM_EXPIRY_DATE", "SEM_TICK_SIZE", "SEM_STRIKE_PRICE", "SEM_OPTION_TYPE", "SEM_SERIES"]
 
 _df: pd.DataFrame | None = None
 _loaded = 0.0
@@ -114,6 +114,16 @@ async def search(q: str, kind: str = "equity", limit: int = 20) -> list[dict]:
     rows = rows.assign(_u=rows.sym.str.split("-").str[0]).sort_values("exp")
     rows = rows.groupby("_u", sort=True).apply(lambda g: _near_month(g, False, 1), include_groups=False).reset_index(level=0, drop=True)
     return [_row(r, "NSE_FNO", "FUTSTK") for _, r in rows.head(limit).iterrows()]
+
+
+async def fno_stocks() -> list[dict]:
+    """Every NSE stock with a running futures contract, as its cash-market share: [{symbol, sid}]."""
+    d = await _load()
+    fut = d[(d.SEM_EXM_EXCH_ID == "NSE") & (d.SEM_INSTRUMENT_NAME == "FUTSTK") & (d["exp"] >= pd.Timestamp.today().normalize())]
+    names = set(fut.sym.str.rsplit("-", n=2).str[0])   # M&M-Jan2027-FUT, BAJAJ-AUTO-Jan2027-FUT
+    eq = d[(d.SEM_EXM_EXCH_ID == "NSE") & (d.SEM_INSTRUMENT_NAME == "EQUITY") & (d.SEM_SERIES == "EQ") & d.sym.isin(names)
+           & ~d.sym.str.contains("NSETEST")]   # the exchange's dummy symbols
+    return [{"symbol": r.sym, "sid": r.SEM_SMST_SECURITY_ID} for r in eq.sort_values("sym").itertuples()]
 
 
 OPTIONS = {"NIFTY": ("NSE", "OPTIDX"), "BANKNIFTY": ("NSE", "OPTIDX"), "SENSEX": ("BSE", "OPTIDX"), "CRUDEOIL": ("MCX", "OPTFUT")}

@@ -28,6 +28,15 @@ async def intraday_history(client_id: str, token: str, security_id: str, segment
         return r.json()
 
 
+async def daily_history(token: str, security_id: str, segment: str, instrument: str, from_day: str, to_day: str) -> dict:
+    """Daily candles; to_day is not included, and Dhan has nothing for the current day."""
+    body = {"securityId": security_id, "exchangeSegment": segment, "instrument": instrument, "expiryCode": 0, "fromDate": from_day, "toDate": to_day}
+    async with httpx.AsyncClient(timeout=60) as c:
+        r = await c.post(f"{BASE}/charts/historical", headers=headers(token), json=body)
+        r.raise_for_status()
+        return r.json()
+
+
 class DhanBroker(Broker):
     name = "dhan"
 

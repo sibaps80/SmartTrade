@@ -11,7 +11,7 @@ from fastapi.responses import RedirectResponse
 from fastapi import Cookie, Depends, FastAPI, HTTPException, Response, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
-from . import advisor, config, db, instruments, optrade, signalmgr, tokenstore
+from . import advisor, config, db, instruments, optrade, scanner, signalmgr, tokenstore
 from .backtest import data as btdata
 from .backtest.engine import run_grid
 from .backtest.strategies import STRATEGIES, COMMON
@@ -643,6 +643,23 @@ async def history_bars(security_id: str, day: str, tf: int = 300, row: float = 1
         if x["t"] in checks:
             x["ai"] = checks[x["t"]]
     return out
+
+
+# ---------------- stock scanner ----------------
+@app.get("/api/scanner")
+async def scan_result(tf: str = "D", s: dict = Depends(session)):
+    return scanner.STATE.get(tf)
+
+
+@app.post("/api/scanner")
+async def scan_start(tf: str = "D", s: dict = Depends(session)):
+    if tf not in scanner.LOOKBACK:
+        raise HTTPException(400, "tf must be D or 60")
+    if not s["dhan"]:
+        raise HTTPException(400, "Dhan login required to scan")
+    if not scanner.start(s["dhan"]["token"], tf):
+        raise HTTPException(409, "a scan is already running")
+    return scanner.STATE[tf]
 
 
 # ---------------- backtest ----------------

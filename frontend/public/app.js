@@ -90,11 +90,12 @@ setInterval(() => { if (!document.hidden) pollChime().catch(() => {}); }, 10000)
 
 /* ---------------- shell ---------------- */
 function shell(h) {
-  const tab = h.startsWith('#/backtest') ? 'backtest' : h.startsWith('#/settings') ? 'settings' : h.startsWith('#/news') ? 'news' : 'dashboard';
+  const tab = h.startsWith('#/backtest') ? 'backtest' : h.startsWith('#/settings') ? 'settings' : h.startsWith('#/news') ? 'news' : h.startsWith('#/scanner') ? 'scanner' : 'dashboard';
   const paper = state.settings.paper;
   app.innerHTML = `<nav><b>Smart Trader</b>
     <a href="#/dashboard" class="${tab === 'dashboard' ? 'on' : ''}">Orderflow</a>
     <a href="#/news" class="${tab === 'news' ? 'on' : ''}">News</a>
+    <a href="#/scanner" class="${tab === 'scanner' ? 'on' : ''}">Scanner</a>
     <a href="#/backtest" class="${tab === 'backtest' ? 'on' : ''}">Backtest</a>
     <a href="#/settings" class="${tab === 'settings' ? 'on' : ''}">Settings</a><span class="sp"></span>
     <span class="pill ${paper ? 'paper' : 'live'}">${paper ? 'PAPER' : 'LIVE'}</span>
@@ -102,7 +103,7 @@ function shell(h) {
   const sndLabel = () => { $('#snd').textContent = chime.on ? '🔔 Sound on' : '🔕 Sound off'; };
   sndLabel(); $('#snd').onclick = () => { chime.on = !chime.on; localStorage.chime = chime.on ? 'on' : 'off'; sndLabel(); if (chime.on) beep(1); };
   $('#out').onclick = async () => { await api('/auth/logout', 'POST'); location.hash = '#/login'; };
-  ({ dashboard: historyView, backtest, settings: settingsView, news: newsView })[tab]();
+  ({ dashboard: historyView, backtest, settings: settingsView, news: newsView, scanner: scannerView })[tab]();
 }
 
 /* ---------------- news: collected from RSS feeds, tagged and scored by rules (no model yet) ---------------- */
@@ -138,6 +139,37 @@ async function newsView() {
   $('#nu').onchange = $('#ns').onchange = $('#nh').onchange = load;
   clearInterval(newsTimer); newsTimer = setInterval(load, 30000);
   load();
+}
+
+/* ---------------- scanner: fresh RSI crosses on F&O stocks ---------------- */
+let scanTimer;
+async function scannerView() {
+  $('#main').innerHTML = `<div class="card"><div class="row">
+    <div><label>Candles</label><select id="stf"><option value="D">Daily</option><option value="60">Hourly</option></select></div>
+    <div><label>&nbsp;</label><button class="btn sm" id="srun">Scan F&amp;O stocks</button></div></div>
+    <div class="hint">BUY: Price (EMA 3 of RSI 9) crosses above Strength (WMA 21 of RSI 9) with RSI above 50. SELL: crosses below with RSI below 50. Only crosses on the last closed candle are listed. This is a list to study, not tested trade advice; nothing is traded.</div>
+    <div class="err" id="scerr"></div><div class="hint" id="sinfo"></div><div id="slist" style="overflow:auto"></div></div>`;
+  $('#stf').value = localStorage.scanTf || 'D';
+  const load = async () => {
+    if (!$('#slist')) return clearInterval(scanTimer);
+    const tf = $('#stf').value;
+    let r;
+    try { r = await api(`/scanner?tf=${tf}`); } catch (e) { $('#scerr').textContent = e.message; return; }
+    if (!$('#slist') || tf !== $('#stf').value) return;
+    const busy = r && !r.finished;
+    if (!busy) clearInterval(scanTimer);
+    $('#srun').disabled = busy;
+    $('#scerr').textContent = r?.error || '';
+    const when = t => new Date(t * 1000).toLocaleString('en-IN', { day: '2-digit', month: 'short', ...(tf === 'D' ? {} : { hour: '2-digit', minute: '2-digit', hour12: false }), timeZone: 'Asia/Kolkata' });
+    $('#sinfo').innerHTML = !r ? 'Not scanned yet.' : busy ? `Scanning… ${r.done} of ${r.total || '?'} stocks` :
+      `${r.rows.length} of ${r.total} stocks · candle ${r.candle ? when(r.candle) : '–'} · scanned at ${istTime(r.finished)}${r.provisional ? ' · <span class="sell">today\'s close is the last trade, not the official close: scan again tomorrow morning to confirm</span>' : ''}${r.failed.length ? ` · <span class="sell" title="${esc(r.failed.join(', '))}">${r.failed.length} stocks without data</span>` : ''}`;
+    $('#slist').innerHTML = r?.rows.length ? `<table><tr><th>Stock</th><th>Signal</th><th>Close</th><th>RSI</th><th>Price</th><th>Strength</th></tr>${r.rows.map(x =>
+      `<tr><td>${esc(x.symbol)}</td><td class="${x.side > 0 ? 'buy' : 'sell'}"><b>${x.side > 0 ? 'BUY' : 'SELL'}</b></td><td>${fmt(x.close)}</td><td>${fmt(x.rsi, 1)}</td><td>${fmt(x.price, 1)}</td><td>${fmt(x.strength, 1)}</td></tr>`).join('')}</table>` : '';
+  };
+  const watch = () => { clearInterval(scanTimer); scanTimer = setInterval(load, 2000); return load(); };
+  $('#stf').onchange = () => { localStorage.scanTf = $('#stf').value; watch(); };
+  $('#srun').onclick = async () => { try { await api(`/scanner?tf=${$('#stf').value}`, 'POST'); watch(); } catch (e) { $('#scerr').textContent = e.message; } };
+  watch();
 }
 
 /* ---------------- settings: engine, strategy settings, order log ---------------- */

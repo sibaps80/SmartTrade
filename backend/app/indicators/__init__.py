@@ -14,6 +14,11 @@ def ema(s: pd.Series, n: int) -> pd.Series:
     return s.ewm(span=n, adjust=False, min_periods=n).mean()
 
 
+def wma(s: pd.Series, n: int) -> pd.Series:
+    w = np.arange(1, n + 1)
+    return s.rolling(n).apply(lambda x: (x * w).sum() / w.sum(), raw=True)
+
+
 def bollinger(close: pd.Series, n: int = 20, k: float = 2.0) -> pd.DataFrame:
     mid = close.rolling(n).mean()
     sd = close.rolling(n).std(ddof=0)
