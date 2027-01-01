@@ -152,7 +152,7 @@ async function scannerView() {
     <div><label>&nbsp;</label><button class="btn sm" id="srun">Scan now</button></div></div>
     <div class="hint">Daily candles, buy side. <b>ENTRY</b>: RSI 9 is above Price (EMA 3 of RSI) and Price above Strength (WMA 21 of RSI); RSI and Price are above 50, Strength is below 50 but rising; the gap is widening and the angle between RSI and Strength is at least 30°. Only the first such candle counts. <b>HOLD</b>: RSI has stayed above 50 since an entry, or all three are above 50. <b>WATCH</b>: Price is above Strength and Strength is below 50, but no entry yet. Degrees use a fixed scale, so they will not match every chart zoom. Scans run by themselves at 15:42 and 09:05. In the 2016–2026 test on all F&amp;O stocks these entries did no better than buying any stock on the same day.</div>
     <div class="err" id="scerr"></div><div class="hint" id="sinfo"></div><div id="slist" style="overflow:auto;max-height:560px"></div></div>
-    <div class="card" style="margin-top:16px"><h3>Paper trades</h3><div class="hint" id="spinfo"></div><div id="spaper" style="overflow:auto;max-height:560px"></div></div>
+    <div class="card" style="margin-top:16px"><h3>Paper trades</h3><div class="hint" id="spinfo"></div><div id="spsum" style="overflow:auto;margin:10px 0 18px"></div><div id="spaper" style="overflow:auto;max-height:560px"></div></div>
     <div class="card" style="margin-top:16px"><h3>Entry history</h3><div class="hint" id="shinfo"></div><div id="shist" style="overflow:auto;max-height:560px"></div></div>`;
   $('#sst').value = localStorage.scanShow ?? 'ENTRY';
   $('#sgrp').value = localStorage.scanGroup || '';
@@ -179,13 +179,15 @@ async function scannerView() {
   };
   const drawPaper = () => {
     const q = $('#sq').value.trim().toUpperCase(), list = trades.filter(x => x.symbol.includes(q) && ($('#sgrp').value !== 'my' || MY_STOCKS.includes(x.symbol)));
-    const done = list.filter(x => x.exit_t), open = list.filter(x => x.state === 'OPEN'), sum = a => a.reduce((n, x) => n + x.pct, 0), n = s => list.filter(x => x.state === s).length;
-    const rs = v => `${v < 0 ? '−' : '+'}₹${fmt(Math.abs(v), 0)}`;
-    $('#spinfo').textContent = 'Every entry from 1 Jan 2027: bought at the next open, sold at +10%, at −8% or after 40 trading days, 0.35% costs taken off. ' + (!list.length ? 'No trades yet.' :
-      `${done.length} closed (${n('TARGET')} target, ${n('STOP')} stop, ${n('TIME')} time)${done.length ? `, average ${fmt(sum(done) / done.length)}%, ${rs(sum(done) * 200)} at ₹20,000 a trade` : ''} · ${open.length} open${open.length ? `, ${rs(sum(open) * 200)} so far` : ''} · ${n('WAIT')} to buy at the next open.`);
+    const rs = v => `${v < 0 ? '−' : '+'}₹${fmt(Math.abs(v), 0)}`, tone = v => v > 0 ? 'buy' : v < 0 ? 'sell' : '', sum = a => a.reduce((n, x) => n + x.pct, 0);
+    $('#spinfo').textContent = 'Every entry from 1 Jan 2027: bought at the next open, stop at the low of the candle before the entry, sold after 40 trading days at the latest, 0.35% costs taken off. Each target is followed on its own. Rupees are for ₹20,000 a trade.';
+    $('#spsum').innerHTML = `<table><tr><th>Target</th><th>To buy</th><th>Open</th><th>Open so far</th><th>Closed</th><th>Target hit</th><th>Stopped</th><th>40 days</th><th>Average net</th><th>Closed total</th></tr>${[5, 10].map(g => {
+      const t = list.filter(x => x.goal === g), done = t.filter(x => x.exit_t), open = t.filter(x => x.state === 'OPEN'), n = s => t.filter(x => x.state === s).length;
+      return `<tr><td><b>${g}%</b></td><td>${n('WAIT')}</td><td>${open.length}</td><td class="${tone(sum(open))}">${open.length ? rs(sum(open) * 200) : '–'}</td><td>${done.length}</td><td>${n('TARGET')}</td><td>${n('STOP')}</td><td>${n('TIME')}</td><td class="${tone(sum(done))}">${done.length ? fmt(sum(done) / done.length) + '%' : '–'}</td><td class="${tone(sum(done))}">${done.length ? rs(sum(done) * 200) : '–'}</td></tr>`; }).join('')}</table>`;
     const label = { WAIT: 'BUY NEXT OPEN', OPEN: 'OPEN', TARGET: 'TARGET', STOP: 'STOP', TIME: '40 DAYS' };
-    $('#spaper').innerHTML = list.length ? `<table><tr><th>Stock</th><th>Entry candle</th><th>Status</th><th>Bought</th><th>Price</th><th>Target</th><th>Stop</th><th>Sold</th><th>Price</th><th>Days</th><th>Net</th></tr>${list.map(x =>
-      `<tr><td>${esc(x.symbol)}</td><td>${when(x.t)}</td><td class="${{ TARGET: 'buy', STOP: 'sell' }[x.state] || ''}"><b>${label[x.state]}</b>${x.exit_t && !x.final ? ' <span class="sell" title="from today\'s candle before the official one: may still change">?</span>' : ''}</td><td>${x.buy_t ? when(x.buy_t) : '–'}</td><td>${fmt(x.buy)}</td><td>${x.buy ? fmt(x.buy * 1.1) : '–'}</td><td>${x.buy ? fmt(x.buy * .92) : '–'}</td><td>${x.exit_t ? when(x.exit_t) : '–'}</td><td>${fmt(x.exit ?? x.last)}</td><td>${x.days || '–'}</td><td class="${x.pct > 0 ? 'buy' : x.pct < 0 ? 'sell' : ''}">${x.pct == null ? '–' : fmt(x.pct) + '%'}</td></tr>`).join('')}</table>` : '';
+    list.sort((a, b) => b.t - a.t || a.symbol.localeCompare(b.symbol) || a.goal - b.goal);
+    $('#spaper').innerHTML = list.length ? `<table><tr><th>Stock</th><th>Entry candle</th><th>Target</th><th>Status</th><th>Bought</th><th>Price</th><th>Target price</th><th>Stop</th><th>Sold</th><th>Price</th><th>Days</th><th>Net</th></tr>${list.map(x =>
+      `<tr><td>${esc(x.symbol)}</td><td>${when(x.t)}</td><td>${x.goal}%</td><td class="${{ TARGET: 'buy', STOP: 'sell' }[x.state] || ''}"><b>${label[x.state]}</b>${x.exit_t && !x.final ? ' <span class="sell" title="from today\'s candle before the official one: may still change">?</span>' : ''}</td><td>${x.buy_t ? when(x.buy_t) : '–'}</td><td>${fmt(x.buy)}</td><td>${x.buy ? fmt(x.buy * (1 + x.goal / 100)) : '–'}</td><td>${fmt(x.stop)}</td><td>${x.exit_t ? when(x.exit_t) : '–'}</td><td>${fmt(x.exit ?? x.last)}</td><td>${x.days || '–'}</td><td class="${tone(x.pct)}">${x.pct == null ? '–' : fmt(x.pct) + '%'}</td></tr>`).join('')}</table>` : '<div class="hint">No trades yet.</div>';
   };
   const load = async () => {
     clearTimeout(scanTimer);

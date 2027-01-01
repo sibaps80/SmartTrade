@@ -80,15 +80,16 @@ def test_status_and_entries_match_the_pine_formulas():
 
 
 def test_paper_trade_exits():
-    def go(*bars):        # bars after the entry candle: (open, high, low, close)
-        tr = scanner.trade([(0, 1, 1, 1, 1)] + [(i, *b) for i, b in enumerate(bars, 1)], 0)
+    def go(*bars, goal=10):        # the candle before the entry has its low at 92; bars after the entry candle: (open, high, low, close)
+        tr = scanner.trade([(-1, 95, 96, 92, 95), (0, 96, 99, 94, 99)] + [(i, *b) for i, b in enumerate(bars, 1)], 1, goal)
+        assert tr["stop"] == 92 and tr["goal"] == goal
         return tr["state"], tr["exit_t"], tr["exit"], tr["pct"]
     flat = (100, 101, 99, 100)
     assert go() == ("WAIT", None, None, None)
-    assert go(flat, (100, 105, 99, 104)) == ("OPEN", None, None, 3.65)
+    assert go(flat, (100, 105, 99, 104)) == ("OPEN", None, None, 3.65) and go(flat, (100, 105, 99, 104), goal=5) == ("TARGET", 2, 105, 4.65)
     assert go(flat, (105, 111, 104, 108)) == ("TARGET", 2, 110.0, 9.65)
-    assert go((100, 100, 91, 95)) == ("STOP", 1, 92.0, -8.35)                 # on the day it was bought
-    assert go(flat, (100, 111, 91, 100)) == ("STOP", 2, 92.0, -8.35)          # both touched: the stop
+    assert go((100, 100, 91, 95)) == ("STOP", 1, 92, -8.35)                   # on the day it was bought
+    assert go(flat, (100, 111, 91, 100)) == ("STOP", 2, 92, -8.35)            # both touched: the stop
     assert go(flat, (85, 90, 84, 88)) == ("STOP", 2, 85, -15.35)              # opened below the stop: sold at the open
     assert go(flat, (115, 116, 90, 95)) == ("TARGET", 2, 115, 14.65)          # opened above the target
     assert go(*[flat] * 39) == ("OPEN", None, None, -0.35) and go(*[flat] * 45) == ("TIME", 40, 100, -0.35)
@@ -96,11 +97,12 @@ def test_paper_trade_exits():
 
 def test_paper_trades_come_one_at_a_time_and_stay_open_to_change_until_final():
     flat, win = (100, 101, 99, 100), (100, 111, 99, 108)
-    cs = [(i, *b) for i, b in enumerate([flat, flat, win, flat, flat, win])]
-    run = lambda entries, after=0, prov=False: [(x["t"], x["state"], x["final"]) for x in scanner.paper(cs, [i in entries for i in range(6)], after, prov)]
-    assert run({0, 1, 2}) == [(0, "TARGET", True), (2, "TARGET", True)]       # the entry during a trade is skipped, the one on its exit candle is not
-    assert run({0, 2}, prov=True) == [(0, "TARGET", True), (2, "TARGET", False)]
-    assert run({0, 2}, after=2) == [(2, "TARGET", True)] and run({5}) == [(5, "WAIT", False)]
+    cs = [(i, *b) for i, b in enumerate([(100, 101, 90, 100), (100, 101, 90, 100), flat, win, flat, flat, win])]
+    cs[2] = (2, 100, 101, 95, 100)
+    run = lambda entries, after=0, prov=False: [(x["t"], x["state"], x["final"]) for x in scanner.paper(cs, [i in entries for i in range(7)], 10, after, prov)]
+    assert run({1, 2, 3}) == [(1, "TARGET", True), (3, "TARGET", True)]       # the entry during a trade is skipped, the one on its exit candle is not
+    assert run({1, 3}, prov=True) == [(1, "TARGET", True), (3, "TARGET", False)]
+    assert run({1, 3}, after=3) == [(3, "TARGET", True)] and run({6}) == [(6, "WAIT", False)]
 
 
 def test_too_little_history_gives_nothing():
@@ -127,7 +129,7 @@ def test_todays_candle_comes_from_the_quote_only_after_the_session(monkeypatch):
 
 def scan(monkeypatch, answers, prov=False, kept=()):
     """Runs a whole scan; answers: symbol -> list of results (candles or an exception) for its successive requests. Returns (state, saved entries, saved trades)."""
-    saved, traded = [], []
+    saved, traded = [], {}
     async def stocks():
         return [{"symbol": k, "sid": k} for k in answers]
     async def quotes(client_id, token, segment, sids):
@@ -142,9 +144,9 @@ def scan(monkeypatch, answers, prov=False, kept=()):
         return None
     async def save(tf, st, entries, trades):
         saved.extend(entries)
-        traded.extend(trades)
-    async def load(tf):
-        return list(kept)
+        traded.update(trades)
+    async def load(key):
+        return list(kept) if key == "T5" else []
     monkeypatch.setattr(instruments, "fno_stocks", stocks)
     monkeypatch.setattr(scanner, "candles", candles)
     monkeypatch.setattr(scanner.dhan_api, "day_quotes", quotes)
@@ -166,14 +168,14 @@ def test_a_scan_reports_every_stock_and_asks_again_for_failures(monkeypatch):
     assert [(x["symbol"], x["status"]) for x in r["rows"]] == [("A", "ENTRY"), ("RETRY", "ENTRY")] and r["done"] == 2 and r["total"] == 4 and r["finished"] and not r["error"]
     assert r["failed"] == ["BAD (500)", "EMPTY (RuntimeError)"] and r["candle"] == n - 1
     assert {e["t"] for e in saved if e["provisional"]} == {n - 1} and len(saved) > 2     # only today's close is provisional, not the earlier entries
-    last = traded[-1]["t"]
-    assert {x["symbol"] for x in traded} == {"A", "RETRY"} and traded[-1]["state"] in ("WAIT", "OPEN")
+    assert set(traded) == {"T5", "T10"} and all({x["symbol"] for x in t} == {"A", "RETRY"} and {x["goal"] for x in t} == {int(k[1:])} for k, t in traded.items())
+    last = traded["T5"][-1]["t"]
     for answers, why in (({"A": [401]}, "log in again"), ({"A": [500, 500]}, "no stock"),
                          ({"A": [cands(n)], **{f"X{i}": [400] for i in range(12)}}, "refused 10 stocks in a row")):     # a failed scan keeps the last good result and saves nothing
         bad, saved, _ = scan(monkeypatch, answers)
         assert why in bad["error"] and bad["rows"] == r["rows"] and bad["ok"] == r["ok"] and not saved
     _, _, traded = scan(monkeypatch, {"A": [cands(n)]}, kept=[{"symbol": "A", "final": True, "exit_t": last}, {"symbol": "A", "final": False, "exit_t": None}])
-    assert [x["t"] for x in traded] == [last]                   # finished trades are not made again
+    assert [x["t"] for x in traded["T5"]] == [last] and len(traded["T10"]) > 1      # finished trades are not made again; each target has its own
 
 
 def test_when_scans_are_due(monkeypatch):

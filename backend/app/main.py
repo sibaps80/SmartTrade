@@ -660,7 +660,7 @@ async def scan_history(days: int = 60, s: dict = Depends(session)):
 
 @app.get("/api/scanner/trades")
 async def scan_trades(s: dict = Depends(session)):
-    return await db.scan_trades(scanner.KEY)
+    return [x for g in scanner.TARGETS for x in await db.scan_trades(scanner.trade_key(g))]
 
 
 @app.post("/api/scanner")

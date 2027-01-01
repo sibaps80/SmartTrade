@@ -11,8 +11,8 @@ It never sends an order.
   WATCH     price above strength and strength below 50, without an entry yet
   NONE      anything else
 
-Paper trades: every entry from PAPER_FROM on is bought at the next candle's open and sold at TARGET, at STOP, or at the close of candle HOLD_DAYS; one at a
-time per stock. They are worked out again from the candles on every scan until their exit candle is final.
+Paper trades: every entry from PAPER_FROM on is bought at the next candle's open and sold at the target, at the low of the candle before the entry, or at the
+close of candle HOLD_DAYS. Each of TARGETS is followed on its own, one trade at a time per stock. They are worked out again from the candles on every scan until their exit candle is final.
 It runs by itself twice a trading day (SLOTS) and on request. Entries and trades are kept in the database.
 """
 import asyncio
@@ -38,7 +38,7 @@ KEY = "D3"                       # marks this rule's results in the database; ro
 SCALE = 3.68 / 12                # pixels per RSI point / pixels per candle on the chart the angle was read from
 ANGLE = 30
 PAPER_FROM = 1798741800          # 1 Jan 2027, IST midnight: the candle of the day the rule was fixed, so every trade is on prices not seen before
-TARGET, STOP, HOLD_DAYS = 10, 8, 40
+TARGETS, HOLD_DAYS = (5, 10), 40   # %, trading days
 COST = 0.35                      # % for a round trip: taxes, charges and slippage, as in the backtest
 RETRY = 600                      # seconds before a scan that failed as a whole is tried again
 
@@ -73,13 +73,19 @@ def analyse(cs: list[tuple]) -> tuple[dict, list[dict], list[bool]] | None:
     return row, [{**at(i), "side": 1} for i in range(max(0, n - RECENT), n) if entry[i]], entry
 
 
-def trade(cs: list[tuple], i: int) -> dict:
+def trade_key(goal: int) -> str:
+    """Marks the trades of one target in the database."""
+    return f"T{goal}"
+
+
+def trade(cs: list[tuple], i: int, goal: int) -> dict:
     """The paper trade on the entry at candle i, as far as the candles go. A candle that touches both the stop and the target counts as the stop."""
-    tr = {"t": cs[i][0], "state": "WAIT", "buy_t": None, "buy": None, "exit_t": None, "exit": None, "last": None, "pct": None, "days": 0}
+    stop = cs[i - 1][3]
+    tr = {"t": cs[i][0], "goal": goal, "stop": stop, "state": "WAIT", "buy_t": None, "buy": None, "exit_t": None, "exit": None, "last": None, "pct": None, "days": 0}
     for k, (t, o, h, l, c) in enumerate(cs[i + 1:i + 1 + HOLD_DAYS], 1):
         if k == 1:
             tr.update(state="OPEN", buy_t=t, buy=o)
-        target, stop = tr["buy"] * (1 + TARGET / 100), tr["buy"] * (1 - STOP / 100)
+        target = tr["buy"] * (1 + goal / 100)
         state, x = ("TARGET", o) if k > 1 and o >= target else ("STOP", min(o, stop)) if l <= stop else ("TARGET", target) if h >= target else \
                    ("TIME", c) if k == HOLD_DAYS else ("OPEN", None)
         tr.update(state=state, last=c, days=k, pct=round(((x or c) / tr["buy"] - 1) * 100 - COST, 2))
@@ -88,12 +94,12 @@ def trade(cs: list[tuple], i: int) -> dict:
     return tr
 
 
-def paper(cs: list[tuple], entry: list[bool], after: float, provisional: bool) -> list[dict]:
+def paper(cs: list[tuple], entry: list[bool], goal: int, after: float, provisional: bool) -> list[dict]:
     """The stock's trades on entries from candle time `after` on, one at a time. final = its exit cannot change any more."""
     out, i = [], 0
     while i < len(cs):
         if entry[i] and cs[i][0] >= after:
-            tr = trade(cs, i)
+            tr = trade(cs, i, goal)
             out.append({**tr, "final": tr["exit_t"] is not None and not (provisional and tr["exit_t"] == cs[-1][0])})
             if not tr["exit_t"]:
                 break
@@ -126,11 +132,12 @@ async def _scan(login: dict, st: dict):
     try:
         todo = await instruments.fno_stocks()
         st["total"] = len(todo)
-        rows, entries, trades, provisional = [], [], [], False
-        after = {}                        # stock -> where its last finished trade ended
-        for x in await db.scan_trades(KEY):
-            if x["final"]:
-                after[x["symbol"]] = max(after.get(x["symbol"], 0), x["exit_t"])
+        rows, entries, trades, provisional = [], [], {trade_key(g): [] for g in TARGETS}, False
+        after = {}                        # (trade key, stock) -> where its last finished trade ended
+        for key in trades:
+            for x in await db.scan_trades(key):
+                if x["final"]:
+                    after[key, x["symbol"]] = max(after.get((key, x["symbol"]), 0), x["exit_t"])
         quotes = {}
         if (st["started"] + IST) % DAY >= CLOSE:
             quotes = await dhan_api.day_quotes(login["client_id"], login["token"], "NSE_EQ", [s["sid"] for s in todo])
@@ -147,7 +154,9 @@ async def _scan(login: dict, st: dict):
                     if res:
                         rows.append({"symbol": s["symbol"], **res[0]})
                         entries += [{"symbol": s["symbol"], **e, "provisional": prov and e["t"] == cs[-1][0]} for e in res[1]]
-                        trades += [{"symbol": s["symbol"], **x} for x in paper(cs, res[2], after.get(s["symbol"], PAPER_FROM), prov)]
+                        for g in TARGETS:
+                            key = trade_key(g)
+                            trades[key] += [{"symbol": s["symbol"], **x} for x in paper(cs, res[2], g, after.get((key, s["symbol"]), PAPER_FROM), prov)]
                     st["done"] += 1
                     refused = 0
                 except Exception as e:  # noqa: BLE001  one stock without data must not stop the scan

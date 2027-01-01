@@ -253,9 +253,9 @@ async def opt_load(since: float) -> list[dict]:
 
 
 # ---------------- stock scanner ----------------
-async def save_scan(tf: str, st: dict, entries: list[dict], trades: list[dict]):
+async def save_scan(tf: str, st: dict, entries: list[dict], trades: dict[str, list[dict]]):
     """Keeps the latest result and adds new entries. A recorded entry never changes, except a provisional one: it is judged again once its candle is final.
-    Paper trades that are not final are replaced by what this scan found."""
+    Paper trades (by their key, kept in the tf column) that are not final are replaced by what this scan found."""
     if not _pool:
         return
     import json
@@ -265,17 +265,18 @@ async def save_scan(tf: str, st: dict, entries: list[dict], trades: list[dict]):
         if entries:
             await cur.executemany("INSERT IGNORE INTO scan_entries (tf,symbol,t,side,close,rsi,price,strength,provisional) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
                                   [(tf, e["symbol"], e["t"], e["side"], e["close"], e["rsi"], e["price"], e["strength"], e["provisional"]) for e in entries])
-        await cur.executemany("DELETE FROM scan_trades WHERE tf=%s AND symbol=%s AND NOT final", [(tf, r["symbol"]) for r in st["rows"]])
-        if trades:
-            await cur.executemany("REPLACE INTO scan_trades (tf,symbol,t,final,doc) VALUES (%s,%s,%s,%s,%s)", [(tf, x["symbol"], x["t"], x["final"], json.dumps(x)) for x in trades])
+        for key, found in trades.items():
+            await cur.executemany("DELETE FROM scan_trades WHERE tf=%s AND symbol=%s AND NOT final", [(key, r["symbol"]) for r in st["rows"]])
+            if found:
+                await cur.executemany("REPLACE INTO scan_trades (tf,symbol,t,final,doc) VALUES (%s,%s,%s,%s,%s)", [(key, x["symbol"], x["t"], x["final"], json.dumps(x)) for x in found])
 
 
-async def scan_trades(tf: str) -> list[dict]:
+async def scan_trades(key: str) -> list[dict]:
     if not _pool:
         return []
     import json
     async with _pool.acquire() as c, c.cursor() as cur:
-        await cur.execute("SELECT doc FROM scan_trades WHERE tf=%s ORDER BY t DESC, symbol", (tf,))
+        await cur.execute("SELECT doc FROM scan_trades WHERE tf=%s ORDER BY t DESC, symbol", (key,))
         return [json.loads(d) for (d,) in await cur.fetchall()]
 
 
