@@ -649,24 +649,27 @@ async def history_bars(security_id: str, day: str, tf: int = 300, row: float = 1
 
 # ---------------- stock scanner ----------------
 @app.get("/api/scanner")
-async def scan_result(tf: str = "D", s: dict = Depends(session)):
-    return scanner.STATE.get(tf)
+async def scan_result(s: dict = Depends(session)):
+    return scanner.STATE.get(scanner.KEY)
 
 
 @app.get("/api/scanner/history")
-async def scan_history(tf: str = "D", days: int = 7, s: dict = Depends(session)):
-    return await db.scan_entries(tf, time.time() - days * 86400)
+async def scan_history(days: int = 60, s: dict = Depends(session)):
+    return await db.scan_entries(scanner.KEY, time.time() - days * 86400)
+
+
+@app.get("/api/scanner/trades")
+async def scan_trades(s: dict = Depends(session)):
+    return await db.scan_trades(scanner.KEY)
 
 
 @app.post("/api/scanner")
-async def scan_start(tf: str = "D", s: dict = Depends(session)):
-    if tf not in scanner.LOOKBACK:
-        raise HTTPException(400, "tf must be D or 60")
+async def scan_start(s: dict = Depends(session)):
     if not s["dhan"]:
         raise HTTPException(400, "Dhan login required to scan")
-    if not scanner.start(s["dhan"]["token"], tf):
+    if not scanner.start(s["dhan"]["token"]):
         raise HTTPException(409, "a scan is already running")
-    return scanner.STATE[tf]
+    return scanner.STATE[scanner.KEY]
 
 
 # ---------------- backtest ----------------

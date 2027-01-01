@@ -1,16 +1,22 @@
-"""Stock scanner: where the smoothed RSI of every NSE stock that has futures stands on its last closed candle. It only lists; it never trades.
+"""Stock scanner: where the smoothed RSI of every NSE stock that has futures stands on its last closed daily candle, with paper trades on its entries.
+It never sends an order.
 
   rsi       RSI(9) of the close
   price     EMA(3) of the RSI   (the script's green "Price" line)
   strength  WMA(21) of the RSI  (the script's red "Strength" line)
-  ENTRY     all three are above 50 (BUY) or below 50 (SELL) on this close and were not on the one before
-  HOLD      an earlier entry whose three lines are all still on that side
-  WATCH     price is beyond strength with the RSI on the same side of 50, but the three are not all there yet
+  angle     between the rsi and the strength line, in degrees, from their average move over 3 candles at a fixed chart scale (SCALE)
+  ENTRY     the lines fan out from low: rsi > price > strength, rsi and price above 50, strength below 50 but rising, the gap between rsi and strength
+            widening, angle at least ANGLE. Only the first such candle since the rsi went above 50
+  HOLD      rsi has stayed above 50 since an entry, or all three are above 50
+  WATCH     price above strength and strength below 50, without an entry yet
   NONE      anything else
 
-It runs by itself after each candle closes (SLOTS) and on request. Entries are kept in the database.
+Paper trades: every entry from PAPER_FROM on is bought at the next candle's open and sold at TARGET, at STOP, or at the close of candle HOLD_DAYS; one at a
+time per stock. They are worked out again from the candles on every scan until their exit candle is final.
+It runs by itself twice a trading day (SLOTS) and on request. Entries and trades are kept in the database.
 """
 import asyncio
+import math
 import time
 
 import httpx
@@ -20,86 +26,119 @@ from . import db, instruments, tokenstore
 from .brokers import dhan as dhan_api
 from .indicators import ema, rsi, wma
 
-IST, DAY, HOUR = 19800, 86400, 3600
+IST, DAY = 19800, 86400
 CLOSE = 15 * 3600 + 40 * 60      # IST second of the day when the day's candles are final (session and closing auction over)
 GAP = 0.25                       # seconds between requests: Dhan allows 5 data requests a second
-LOOKBACK = {"D": 300, "60": 89}  # calendar days of candles (Dhan gives at most 90 days of intraday per request)
-
-RECENT = 35                      # candles looked back for entries, so hours missed while the app was down are filled in later
-SLOTS = {"60": [h * 3600 + 17 * 60 for h in range(10, 16)] + [CLOSE + 120],   # IST second of the day: two minutes after each hourly candle
-         "D": [9 * 3600 + 5 * 60, CLOSE + 120]}                               # after the close (provisional), and next morning with the official close
+PAUSE = 30                       # seconds before the stocks that failed are asked for again
+LOOKBACK = 300                   # calendar days of candles
+RECENT = 35                      # candles looked back for entries, so days missed while the app was down are filled in later
+SLOTS = [9 * 3600 + 5 * 60, CLOSE + 120]   # IST second of the day: after the close (provisional), and next morning with the official close
+KEY = "D3"                       # marks this rule's results in the database; rows under other keys come from earlier rules
+SCALE = 3.68 / 12                # pixels per RSI point / pixels per candle on the chart the angle was read from
+ANGLE = 30
+PAPER_FROM = 1798741800          # 1 Jan 2027, IST midnight: the candle of the day the rule was fixed, so every trade is on prices not seen before
+TARGET, STOP, HOLD_DAYS = 10, 8, 40
+COST = 0.35                      # % for a round trip: taxes, charges and slippage, as in the backtest
 RETRY = 600                      # seconds before a scan that failed as a whole is tried again
 
-STATE: dict[str, dict] = {}      # timeframe -> the latest scan
+STATE: dict[str, dict] = {}      # KEY -> the latest scan
 _task: asyncio.Task | None = None
 
 
-def analyse(cs: list[tuple]) -> tuple[dict, list[dict]] | None:
-    """(where the last of these (time, close) candles stands, the entries among the last RECENT ones); None with too little history."""
-    close = pd.Series([c for _, c in cs], dtype=float)
+def analyse(cs: list[tuple]) -> tuple[dict, list[dict], list[bool]] | None:
+    """(where the last of these (time, open, high, low, close) candles stands, the entries among the last RECENT ones, entry or not for every candle);
+    None with too little history."""
+    close = pd.Series([c[4] for c in cs], dtype=float)
     r = rsi(close, 9)
     price, strength = ema(r, 3), wma(r, 21)
     if len(cs) < 2 or pd.isna(strength.iloc[-2]):
         return None
-    lines = pd.concat([r, price, strength], axis=1)
-    state = ((lines > 50).all(axis=1).astype(int) - (lines < 50).all(axis=1).astype(int)).tolist()
-    at = lambda i: {"t": cs[i][0], "close": cs[i][1], "rsi": round(float(r.iloc[i]), 1), "price": round(float(price.iloc[i]), 1), "strength": round(float(strength.iloc[i]), 1)}
+    gap, slope = r - strength, lambda x: ((x - x.shift(3)) / 3 * SCALE).map(math.atan).map(math.degrees)
+    angle = slope(r) - slope(strength)
+    fan = (r > price) & (price > strength) & (price > 50) & (strength < 50) & (strength > strength.shift()) & (gap > gap.shift()) & (angle >= ANGLE)
+    entry = (fan & (fan.groupby((r <= 50).cumsum()).cumsum() == 1)).tolist()     # the first one since the rsi went above 50
+    lines = {"rsi": r, "price": price, "strength": strength, "angle": angle}
+    at = lambda i: {"t": cs[i][0], "close": cs[i][4], **{k: round(float(x.iloc[i]), 1) if pd.notna(x.iloc[i]) else None for k, x in lines.items()}}
     n = len(cs)
-    entries = [{**at(i), "side": state[i]} for i in range(max(1, n - RECENT), n) if state[i] and state[i] != state[i - 1] and not pd.isna(strength.iloc[i - 1])]
-    row = {**at(-1), "side": state[-1], "status": "NONE", "since": None, "since_close": None}
-    if state[-1]:
-        i = n - 1
-        while i and state[i - 1] == state[-1]:
-            i -= 1
-        row.update(status="ENTRY" if i == n - 1 else "HOLD", since=cs[i][0], since_close=cs[i][1])
-    else:
-        ahead = price.iloc[-1] - strength.iloc[-1]
-        side = 1 if ahead > 0 and r.iloc[-1] > 50 else -1 if ahead < 0 and r.iloc[-1] < 50 else 0
-        if side:
-            row.update(side=side, status="WATCH")
-    return row, entries
+    row = {**at(n - 1), "status": "NONE", "since": None, "since_close": None}
+    start = n                    # where the rsi went above 50
+    while start and r.iloc[start - 1] > 50:
+        start -= 1
+    since = next((i for i in range(start, n) if entry[i]), start if start < n and price.iloc[-1] > 50 and strength.iloc[-1] > 50 else None)
+    if since is not None:
+        row.update(status="ENTRY" if entry[-1] else "HOLD", since=cs[since][0], since_close=cs[since][4])
+    elif strength.iloc[-1] < 50 and price.iloc[-1] > strength.iloc[-1]:
+        row["status"] = "WATCH"
+    return row, [{**at(i), "side": 1} for i in range(max(0, n - RECENT), n) if entry[i]], entry
 
 
-def closed_hours(candles: list[tuple], now: float) -> list[tuple]:
-    """Drops the hourly candle still forming. The last one of the day (15:15) ends with the session, not an hour later."""
-    return [(t, c) for t, c in candles if t + HOUR <= now or (now + IST) // DAY > (t + IST) // DAY or (now + IST) % DAY >= CLOSE]
+def trade(cs: list[tuple], i: int) -> dict:
+    """The paper trade on the entry at candle i, as far as the candles go. A candle that touches both the stop and the target counts as the stop."""
+    tr = {"t": cs[i][0], "state": "WAIT", "buy_t": None, "buy": None, "exit_t": None, "exit": None, "last": None, "pct": None, "days": 0}
+    for k, (t, o, h, l, c) in enumerate(cs[i + 1:i + 1 + HOLD_DAYS], 1):
+        if k == 1:
+            tr.update(state="OPEN", buy_t=t, buy=o)
+        target, stop = tr["buy"] * (1 + TARGET / 100), tr["buy"] * (1 - STOP / 100)
+        state, x = ("TARGET", o) if k > 1 and o >= target else ("STOP", min(o, stop)) if l <= stop else ("TARGET", target) if h >= target else \
+                   ("TIME", c) if k == HOLD_DAYS else ("OPEN", None)
+        tr.update(state=state, last=c, days=k, pct=round(((x or c) / tr["buy"] - 1) * 100 - COST, 2))
+        if x:
+            return {**tr, "exit_t": t, "exit": round(x, 2)}
+    return tr
+
+
+def paper(cs: list[tuple], entry: list[bool], after: float, provisional: bool) -> list[dict]:
+    """The stock's trades on entries from candle time `after` on, one at a time. final = its exit cannot change any more."""
+    out, i = [], 0
+    while i < len(cs):
+        if entry[i] and cs[i][0] >= after:
+            tr = trade(cs, i)
+            out.append({**tr, "final": tr["exit_t"] is not None and not (provisional and tr["exit_t"] == cs[-1][0])})
+            if not tr["exit_t"]:
+                break
+            i += tr["days"]      # a new entry may come on the candle that closed the last trade
+        else:
+            i += 1
+    return out
 
 
 def _today(now: float) -> float:
     return (now + IST) // DAY * DAY - IST
 
 
-async def candles(token: str, sid: str, tf: str, now: float) -> tuple[list[tuple], bool]:
-    """([(time, close)] of closed candles, provisional). Dhan's daily candles end with the previous day: once the session is over, today's close is
-    taken from the last hourly candle. That is the last trade, not the official closing price, so it is marked provisional."""
+async def candles(token: str, sid: str, now: float) -> tuple[list[tuple], bool]:
+    """([(time, open, high, low, close)] of closed daily candles, provisional). Dhan's daily candles end with the previous day: once the session is over, today's candle is
+    put together from the hourly ones. Its close is the last trade, not the official closing price, so it is marked provisional."""
     day = lambda t: time.strftime("%Y-%m-%d", time.gmtime(t + IST))
-    async def hourly(days):
-        await asyncio.sleep(GAP)
-        r = await dhan_api.intraday_history("", token, sid, "NSE_EQ", "EQUITY", 60, f"{day(now - days * DAY)} 09:15:00", f"{day(now)} 23:59:00")
-        return closed_hours(list(zip(r.get("timestamp", []), r.get("close", []))), now)
-    if tf == "60":
-        return await hourly(LOOKBACK[tf]), False
+    pairs = lambda r: list(zip(*(r.get(k, []) for k in ("timestamp", "open", "high", "low", "close"))))
     await asyncio.sleep(GAP)
-    r = await dhan_api.daily_history(token, sid, "NSE_EQ", "EQUITY", day(now - LOOKBACK[tf] * DAY), day(now + DAY))
-    out = list(zip(r.get("timestamp", []), r.get("close", [])))
+    out = pairs(await dhan_api.daily_history(token, sid, "NSE_EQ", "EQUITY", day(now - LOOKBACK * DAY), day(now + DAY)))
     if (now + IST) % DAY < CLOSE:
         return [x for x in out if x[0] < _today(now)], False
     if out and out[-1][0] < _today(now):
-        today = [x for x in await hourly(0) if x[0] >= _today(now)]   # empty on a holiday
+        await asyncio.sleep(GAP)
+        hours = pairs(await dhan_api.intraday_history("", token, sid, "NSE_EQ", "EQUITY", 60, f"{day(now)} 09:15:00", f"{day(now)} 23:59:00"))
+        today = [x for x in hours if x[0] >= _today(now)]   # empty on a holiday
         if today:
-            return out + [(_today(now), today[-1][1])], True
+            _, o, h, l, c = zip(*today)
+            return out + [(_today(now), o[0], max(h), min(l), c[-1])], True
     return out, False
 
 
-async def _scan(token: str, tf: str, st: dict):
+async def _scan(token: str, st: dict):
     try:
-        stocks = await instruments.fno_stocks()
-        st["total"] = len(stocks)
-        rows, entries, provisional = [], [], False
-        for s in stocks:
-            for attempt in (1, 2):
+        todo = await instruments.fno_stocks()
+        st["total"] = len(todo)
+        rows, entries, trades, provisional = [], [], [], False
+        after = {}                        # stock -> where its last finished trade ended
+        for x in await db.scan_trades(KEY):
+            if x["final"]:
+                after[x["symbol"]] = max(after.get(x["symbol"], 0), x["exit_t"])
+        for last in (False, True):        # the second round asks again for the stocks that failed in the first
+            failed = []
+            for s in todo:
                 try:
-                    cs, prov = await candles(token, s["sid"], tf, st["started"])
+                    cs, prov = await candles(token, s["sid"], st["started"])
                     if not cs:
                         raise RuntimeError("no candles")
                     provisional = provisional or prov
@@ -107,60 +146,60 @@ async def _scan(token: str, tf: str, st: dict):
                     if res:
                         rows.append({"symbol": s["symbol"], **res[0]})
                         entries += [{"symbol": s["symbol"], **e, "provisional": prov and e["t"] == cs[-1][0]} for e in res[1]]
-                    break
-                except httpx.HTTPStatusError as e:
-                    code = e.response.status_code
+                        trades += [{"symbol": s["symbol"], **x} for x in paper(cs, res[2], after.get(s["symbol"], PAPER_FROM), prov)]
+                    st["done"] += 1
+                except Exception as e:  # noqa: BLE001  one stock without data must not stop the scan
+                    code = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else type(e).__name__
                     if code in (401, 403):
                         raise RuntimeError(f"Dhan refused the request ({code}): log in again or check the Data API subscription")
-                    if code == 429 and attempt == 1:
-                        await asyncio.sleep(10)
-                        continue
-                    st["failed"].append(f"{s['symbol']} ({code})")
-                    break
-                except Exception as e:  # noqa: BLE001  one stock without data must not stop the scan
-                    st["failed"].append(f"{s['symbol']} ({type(e).__name__})")
-                    break
-            st["done"] += 1
+                    failed.append((s, code))
+            if not failed or last:
+                break
+            print(f"scanner: trying {len(failed)} stocks again:", *(f"{s['symbol']} ({code})" for s, code in failed[:5]), flush=True)
+            await asyncio.sleep(PAUSE)
+            todo = [s for s, _ in failed]
+        st["failed"] = [f"{s['symbol']} ({code})" for s, code in failed]
         if not rows:
             raise RuntimeError("no stock returned usable candles")
+        rows.sort(key=lambda x: x["symbol"])
         st.update(rows=rows, candle=max(x["t"] for x in rows), provisional=provisional, ok=st["started"], scanned=time.time())
     except Exception as e:  # noqa: BLE001
         st["error"] = str(e)[:200]
     st["finished"] = time.time()
     if st["error"]:
-        print(f"scanner {tf}: {st['error']}", flush=True)
+        print(f"scanner: {st['error']}", flush=True)
         return
-    print(f"scanner {tf}: {len(rows)} stocks, {sum(x['status'] == 'ENTRY' and x['t'] == st['candle'] for x in rows)} new entries, {len(st['failed'])} without data", flush=True)
+    print(f"scanner: {len(rows)} stocks, {sum(x['status'] == 'ENTRY' and x['t'] == st['candle'] for x in rows)} new entries, {len(failed)} without data", flush=True)
     try:
-        await db.save_scan(tf, st, entries)
+        await db.save_scan(KEY, st, entries, trades)
     except Exception as e:  # noqa: BLE001  the page still shows this scan
         print("scanner save:", type(e).__name__, e, flush=True)
 
 
-def start(token: str, tf: str) -> bool:
+def start(token: str) -> bool:
     """Starts a scan in the background; False when one is already running. The previous result stays on show until this one is complete."""
     global _task
     if _task and not _task.done():
         return False
-    old = STATE.get(tf) or {"rows": [], "candle": None, "provisional": False, "ok": 0, "scanned": None}
-    STATE[tf] = {**old, "tf": tf, "started": time.time(), "finished": None, "total": 0, "done": 0, "failed": [], "error": None}
-    _task = asyncio.create_task(_scan(token, tf, STATE[tf]))
+    old = STATE.get(KEY) or {"rows": [], "candle": None, "provisional": False, "ok": 0, "scanned": None}
+    STATE[KEY] = {**old, "started": time.time(), "finished": None, "total": 0, "done": 0, "failed": [], "error": None}
+    _task = asyncio.create_task(_scan(token, STATE[KEY]))
     return True
 
 
-def last_slot(tf: str, now: float) -> float:
+def last_slot(now: float) -> float:
     """The latest time at or before now when a scan was due (Monday to Friday)."""
     day = _today(now)
     while True:
-        past = [day + x for x in SLOTS[tf] if day + x <= now]
+        past = [day + x for x in SLOTS if day + x <= now]
         if past and time.gmtime(day + IST).tm_wday < 5:
             return past[-1]
         day -= DAY
 
 
-def due(tf: str, now: float) -> bool:
-    st = STATE.get(tf)
-    return not st or (st["ok"] < last_slot(tf, now) and not (st["error"] and now - st["started"] < RETRY))
+def due(now: float) -> bool:
+    st = STATE.get(KEY)
+    return not st or (st["ok"] < last_slot(now) and not (st["error"] and now - st["started"] < RETRY))
 
 
 async def loop():
@@ -168,9 +207,8 @@ async def loop():
     while True:
         try:
             login = tokenstore.load()
-            for tf in SLOTS:
-                if login and due(tf, time.time()):
-                    start(login["token"], tf)
+            if login and due(time.time()):
+                start(login["token"])
         except Exception as e:  # noqa: BLE001
             print("scanner:", type(e).__name__, e, flush=True)
         await asyncio.sleep(20)

@@ -1,6 +1,7 @@
 import asyncio
 import calendar
 import itertools
+import math
 import random
 
 import httpx
@@ -37,70 +38,105 @@ def wave(n):
 
 
 def cands(n):
-    return list(enumerate(wave(n)))
+    return [(i, c, c, c, c) for i, c in enumerate(wave(n))]
 
 
-def side_of(n):
-    v = pine(wave(n))
-    return 1 if min(v) > 50 else -1 if max(v) < 50 else 0
+def deg(now, before):
+    return math.degrees(math.atan((now - before) / 3 * scanner.SCALE))
+
+
+def is_fan(n):
+    (r, e, w), (r1, _, w1), (r3, _, w3) = pine(wave(n)), pine(wave(n - 1)), pine(wave(n - 3))
+    return r > e > w and e > 50 > w > w1 and r - w > r1 - w1 and deg(r, r3) - deg(w, w3) >= 30
+
+
+def start_of(n):
+    """The candle count where the rsi went above 50."""
+    while pine(wave(n - 1))[0] > 50:
+        n -= 1
+    return n
+
+
+def is_entry(n):
+    return is_fan(n) and not any(is_fan(j) for j in range(start_of(n), n))
 
 
 def test_status_and_entries_match_the_pine_formulas():
-    seen = set()
+    seen, ENTRY = set(), {n: is_entry(n) for n in range(100, 260)}
     for n in range(150, 260):
-        row, entries = scanner.analyse(cands(n))
-        (r, e, w), now, before = pine(wave(n)), side_of(n), side_of(n - 1)
-        assert (row["rsi"], row["price"], row["strength"]) == pytest.approx((r, e, w), abs=0.06)
-        watch = 1 if e > w and r > 50 else -1 if e < w and r < 50 else 0
-        want = ("ENTRY" if now != before else "HOLD", now) if now else ("WATCH", watch) if watch else ("NONE", 0)
-        assert (row["status"], row["side"]) == want
+        row, entries, flags = scanner.analyse(cands(n))
+        r, e, w = pine(wave(n))
+        r3, _, w3 = pine(wave(n - 3))
+        assert (row["rsi"], row["price"], row["strength"], row["angle"]) == pytest.approx((r, e, w, deg(r, r3) - deg(w, w3)), abs=0.11)
+        k = start_of(n) if r > 50 else None
+        since = next((j for j in range(k, n + 1) if ENTRY[j]), k if min(e, w) > 50 else None) if k else None
+        want = "ENTRY" if ENTRY[n] else "HOLD" if since else "WATCH" if w < 50 and e > w else "NONE"
+        assert row["status"] == want
+        assert (row["since"], row["since_close"]) == ((since - 1, wave(n)[since - 1]) if since else (None, None))
+        assert [x["t"] for x in entries] == [j - 1 for j in range(n - scanner.RECENT + 1, n + 1) if ENTRY[j]]
+        assert flags[99:] == [ENTRY[j] for j in range(100, n + 1)]
         seen.add(want)
-        assert [(x["t"], x["side"]) for x in entries] == [(k - 1, side_of(k)) for k in range(n - scanner.RECENT + 1, n + 1) if side_of(k) and side_of(k) != side_of(k - 1)]
-        if now:      # since = the close where all three got there
-            k = row["since"] + 1
-            assert all(side_of(j) == now for j in range(k, n + 1)) and side_of(k - 1) != now and row["since_close"] == wave(n)[k - 1]
-    assert {(s, d) for s in ("ENTRY", "HOLD", "WATCH") for d in (1, -1)} <= seen
+    assert seen == {"ENTRY", "HOLD", "WATCH", "NONE"}
+
+
+def test_paper_trade_exits():
+    def go(*bars):        # bars after the entry candle: (open, high, low, close)
+        tr = scanner.trade([(0, 1, 1, 1, 1)] + [(i, *b) for i, b in enumerate(bars, 1)], 0)
+        return tr["state"], tr["exit_t"], tr["exit"], tr["pct"]
+    flat = (100, 101, 99, 100)
+    assert go() == ("WAIT", None, None, None)
+    assert go(flat, (100, 105, 99, 104)) == ("OPEN", None, None, 3.65)
+    assert go(flat, (105, 111, 104, 108)) == ("TARGET", 2, 110.0, 9.65)
+    assert go((100, 100, 91, 95)) == ("STOP", 1, 92.0, -8.35)                 # on the day it was bought
+    assert go(flat, (100, 111, 91, 100)) == ("STOP", 2, 92.0, -8.35)          # both touched: the stop
+    assert go(flat, (85, 90, 84, 88)) == ("STOP", 2, 85, -15.35)              # opened below the stop: sold at the open
+    assert go(flat, (115, 116, 90, 95)) == ("TARGET", 2, 115, 14.65)          # opened above the target
+    assert go(*[flat] * 39) == ("OPEN", None, None, -0.35) and go(*[flat] * 45) == ("TIME", 40, 100, -0.35)
+
+
+def test_paper_trades_come_one_at_a_time_and_stay_open_to_change_until_final():
+    flat, win = (100, 101, 99, 100), (100, 111, 99, 108)
+    cs = [(i, *b) for i, b in enumerate([flat, flat, win, flat, flat, win])]
+    run = lambda entries, after=0, prov=False: [(x["t"], x["state"], x["final"]) for x in scanner.paper(cs, [i in entries for i in range(6)], after, prov)]
+    assert run({0, 1, 2}) == [(0, "TARGET", True), (2, "TARGET", True)]       # the entry during a trade is skipped, the one on its exit candle is not
+    assert run({0, 2}, prov=True) == [(0, "TARGET", True), (2, "TARGET", False)]
+    assert run({0, 2}, after=2) == [(2, "TARGET", True)] and run({5}) == [(5, "WAIT", False)]
 
 
 def test_too_little_history_gives_nothing():
     assert all(scanner.analyse(cands(n)) is None for n in (0, 1, 20, 30))
 
 
-def test_the_hourly_candle_still_forming_is_dropped():
-    c = [(ts("2027-01-01 13:15"), 1.0), (ts("2027-01-01 14:15"), 2.0), (ts("2027-01-01 15:15"), 3.0)]
-    last = lambda at: scanner.closed_hours([x for x in c if x[0] <= ts(at)], ts(at))[-1][1]
-    assert last("2027-01-01 15:14") == 1.0 and last("2027-01-01 15:15") == 2.0
-    assert last("2027-01-01 15:35") == 2.0 and last("2027-01-01 15:40") == 3.0 and last("2027-01-02 09:00") == 3.0
-
-
 def serve(monkeypatch, daily, hourly):
-    async def d(*a):
-        return {"timestamp": [ts(x) for x, _ in daily], "close": [c for _, c in daily]}
-    async def h(*a):
-        return {"timestamp": [ts(x) for x, _ in hourly], "close": [c for _, c in hourly]}
-    monkeypatch.setattr(scanner.dhan_api, "daily_history", d)
-    monkeypatch.setattr(scanner.dhan_api, "intraday_history", h)
+    """daily: (day, close); hourly: (time, open, high, low, close)"""
+    def reply(rows):
+        async def f(*a):
+            return dict(zip(("timestamp", "open", "high", "low", "close"), map(list, zip(*[(ts(t), *x) for t, *x in rows])))) if rows else {}
+        return f
+    monkeypatch.setattr(scanner.dhan_api, "daily_history", reply([(d, c, c, c, c) for d, c in daily]))
+    monkeypatch.setattr(scanner.dhan_api, "intraday_history", reply(hourly))
     monkeypatch.setattr(scanner, "GAP", 0)
 
 
 def test_daily_uses_todays_close_only_after_the_session(monkeypatch):
-    get = lambda at: asyncio.run(scanner.candles("t", "1", "D", ts(at)))
-    serve(monkeypatch, [("2026-12-30", 1.0), ("2026-12-31", 2.0)], [("2027-01-01 14:15", 3.0), ("2027-01-01 15:15", 4.0)])
-    assert get("2027-01-01 13:00") == ([(ts("2026-12-30"), 1.0), (ts("2026-12-31"), 2.0)], False)
+    get = lambda at: asyncio.run(scanner.candles("t", "1", ts(at)))
+    day = lambda d, c: (ts(d), c, c, c, c)
+    serve(monkeypatch, [("2026-12-30", 1.0), ("2026-12-31", 2.0)], [("2027-01-01 14:15", 3.0, 9.0, 2.5, 3.5), ("2027-01-01 15:15", 3.5, 5.0, 1.5, 4.0)])
+    assert get("2027-01-01 13:00") == ([day("2026-12-30", 1.0), day("2026-12-31", 2.0)], False)
     cs, prov = get("2027-01-01 16:00")
-    assert cs[-1] == (ts("2027-01-01"), 4.0) and len(cs) == 3 and prov
+    assert cs[-1] == (ts("2027-01-01"), 3.0, 9.0, 1.5, 4.0) and len(cs) == 3 and prov
     serve(monkeypatch, [("2026-12-31", 2.0)], [])                                      # a holiday: nothing traded today
-    assert get("2027-01-01 16:00") == ([(ts("2026-12-31"), 2.0)], False)
-    serve(monkeypatch, [("2026-12-31", 2.0), ("2027-01-01", 5.0)], [("2027-01-01 15:15", 4.0)])   # the official close is there: use it
-    assert get("2027-01-01 20:00")[0][-1] == (ts("2027-01-01"), 5.0) and not get("2027-01-01 20:00")[1]
+    assert get("2027-01-01 16:00") == ([day("2026-12-31", 2.0)], False)
+    serve(monkeypatch, [("2026-12-31", 2.0), ("2027-01-01", 5.0)], [("2027-01-01 15:15", 4.0, 4.0, 4.0, 4.0)])   # the official candle is there: use it
+    assert get("2027-01-01 20:00") == ([day("2026-12-31", 2.0), day("2027-01-01", 5.0)], False)
 
 
-def scan(monkeypatch, answers, prov=False):
-    """Runs a whole scan; answers: symbol -> list of results (candles or an exception) for its successive requests. Returns (state, saved entries)."""
-    saved = []
+def scan(monkeypatch, answers, prov=False, kept=()):
+    """Runs a whole scan; answers: symbol -> list of results (candles or an exception) for its successive requests. Returns (state, saved entries, saved trades)."""
+    saved, traded = [], []
     async def stocks():
         return [{"symbol": k, "sid": k} for k in answers]
-    async def candles(token, sid, tf, now):
+    async def candles(token, sid, now):
         a = answers[sid].pop(0)
         if isinstance(a, int):
             req = httpx.Request("POST", "http://x")
@@ -108,46 +144,54 @@ def scan(monkeypatch, answers, prov=False):
         return a, prov
     async def nosleep(_):
         return None
-    async def save(tf, st, entries):
+    async def save(tf, st, entries, trades):
         saved.extend(entries)
+        traded.extend(trades)
+    async def load(tf):
+        return list(kept)
     monkeypatch.setattr(instruments, "fno_stocks", stocks)
     monkeypatch.setattr(scanner, "candles", candles)
     monkeypatch.setattr(scanner.asyncio, "sleep", nosleep)
     monkeypatch.setattr(scanner.db, "save_scan", save)
+    monkeypatch.setattr(scanner.db, "scan_trades", load)
     async def go():
-        assert scanner.start("t", "D") and not scanner.start("t", "60")     # one scan at a time
+        assert scanner.start("t") and not scanner.start("t")     # one scan at a time
         await scanner._task
-        return scanner.STATE["D"], saved
+        return scanner.STATE[scanner.KEY], saved, traded
     return asyncio.run(go())
 
 
-def test_a_scan_reports_every_stock_and_survives_failures(monkeypatch):
+def test_a_scan_reports_every_stock_and_asks_again_for_failures(monkeypatch):
     monkeypatch.setattr(scanner, "STATE", {})
-    n = next(n for n in range(150, 260) if side_of(n) and side_of(n) != side_of(n - 1))
-    r, saved = scan(monkeypatch, {"A": [cands(n)], "RETRY": [429, cands(n)], "BAD": [500], "EMPTY": [[]]}, prov=True)
-    assert [(x["symbol"], x["status"]) for x in r["rows"]] == [("A", "ENTRY"), ("RETRY", "ENTRY")] and r["done"] == r["total"] == 4 and r["finished"] and not r["error"]
+    monkeypatch.setattr(scanner, "PAPER_FROM", 0)
+    n = next(n for n in range(150, 260) if is_entry(n) and len(scanner.analyse(cands(n))[1]) > 1)
+    r, saved, traded = scan(monkeypatch, {"RETRY": [429, cands(n)], "A": [cands(n)], "BAD": [500, 500], "EMPTY": [[], []]}, prov=True)
+    assert [(x["symbol"], x["status"]) for x in r["rows"]] == [("A", "ENTRY"), ("RETRY", "ENTRY")] and r["done"] == 2 and r["total"] == 4 and r["finished"] and not r["error"]
     assert r["failed"] == ["BAD (500)", "EMPTY (RuntimeError)"] and r["candle"] == n - 1
     assert {e["t"] for e in saved if e["provisional"]} == {n - 1} and len(saved) > 2     # only today's close is provisional, not the earlier entries
-    for answers, why in (({"A": [401]}, "log in again"), ({"A": [500]}, "no stock")):     # a failed scan keeps the last good result and saves nothing
-        bad, saved = scan(monkeypatch, answers)
+    last = traded[-1]["t"]
+    assert {x["symbol"] for x in traded} == {"A", "RETRY"} and traded[-1]["state"] in ("WAIT", "OPEN")
+    for answers, why in (({"A": [401]}, "log in again"), ({"A": [500, 500]}, "no stock")):     # a failed scan keeps the last good result and saves nothing
+        bad, saved, _ = scan(monkeypatch, answers)
         assert why in bad["error"] and bad["rows"] == r["rows"] and bad["ok"] == r["ok"] and not saved
+    _, _, traded = scan(monkeypatch, {"A": [cands(n)]}, kept=[{"symbol": "A", "final": True, "exit_t": last}, {"symbol": "A", "final": False, "exit_t": None}])
+    assert [x["t"] for x in traded] == [last]                   # finished trades are not made again
 
 
 def test_when_scans_are_due(monkeypatch):
-    slot = lambda tf, at: scanner.last_slot(tf, ts(at))
-    assert slot("60", "2027-01-01 10:16") == ts("2026-12-31 15:42") and slot("60", "2027-01-01 10:17") == ts("2027-01-01 10:17")
-    assert slot("60", "2027-01-01 15:41") == ts("2027-01-01 15:17") and slot("60", "2027-01-03 12:00") == ts("2027-01-01 15:42")     # Sunday: Friday's last
-    assert slot("D", "2027-01-04 09:04") == ts("2027-01-01 15:42") and slot("D", "2027-01-04 09:05") == ts("2027-01-04 09:05")
-    st = lambda ok, started, error=None: monkeypatch.setattr(scanner, "STATE", {"60": {"ok": ts(ok), "started": ts(started), "error": error}})
-    now = ts("2027-01-01 11:20")
-    monkeypatch.setattr(scanner, "STATE", {})
-    assert scanner.due("60", now)
-    st("2027-01-01 11:17", "2027-01-01 11:17")
-    assert not scanner.due("60", now)
-    st("2027-01-01 11:10", "2027-01-01 11:10")                  # a scan by hand before the candle closed does not replace the scheduled one
-    assert scanner.due("60", now)
-    st("2027-01-01 10:17", "2027-01-01 11:17", "401")          # failed: again after ten minutes, not every 20 seconds
-    assert not scanner.due("60", now) and scanner.due("60", ts("2027-01-01 11:27"))
+    slot = lambda at: scanner.last_slot(ts(at))
+    assert slot("2027-01-01 15:41") == ts("2027-01-01 09:05") and slot("2027-01-01 15:42") == ts("2027-01-01 15:42")
+    assert slot("2027-01-03 12:00") == slot("2027-01-04 09:04") == ts("2027-01-01 15:42") and slot("2027-01-04 09:05") == ts("2027-01-04 09:05")     # weekend: Friday's last
+    st = lambda ok, started, error=None: monkeypatch.setattr(scanner, "STATE", {scanner.KEY: {"ok": ts(ok), "started": ts(started), "error": error}})
+    due = lambda at: scanner.due(ts(at))
+    monkeypatch.setattr(scanner, "STATE", {"D": {}, "60": {}})      # results of the earlier rule do not count
+    assert due("2027-01-01 15:45")
+    st("2027-01-01 15:42", "2027-01-01 15:42")
+    assert not due("2027-01-01 15:45")
+    st("2027-01-01 15:30", "2027-01-01 15:30")                  # a scan by hand before the close does not replace the scheduled one
+    assert due("2027-01-01 15:45")
+    st("2027-01-01 09:05", "2027-01-01 15:42", "401")          # failed: again after ten minutes, not every 20 seconds
+    assert not due("2027-01-01 15:45") and due("2027-01-01 15:52")
 
 
 def test_fno_stocks_are_the_cash_shares_of_running_futures(monkeypatch):
