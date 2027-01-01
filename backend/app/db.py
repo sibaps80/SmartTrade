@@ -274,6 +274,17 @@ async def save_scan(tf: str, st: dict, entries: list[dict], trades: dict[str, li
                 await cur.executemany("REPLACE INTO scan_trades (tf,symbol,t,final,doc) VALUES (%s,%s,%s,%s,%s)", [(key, x["symbol"], x["t"], x["final"], json.dumps(x)) for x in found])
 
 
+async def save_flow_trades(u: str, since: float, trades: list[dict]):
+    """KAVACH + orderflow trades of one market from `since` on, replaced as a whole. Kept in scan_trades under the key KOF."""
+    if not _pool:
+        return
+    import json
+    async with _pool.acquire() as c, c.cursor() as cur:
+        await cur.execute("DELETE FROM scan_trades WHERE tf='KOF' AND symbol=%s AND t>=%s", (u, since))
+        if trades:
+            await cur.executemany("INSERT INTO scan_trades (tf,symbol,t,final,doc) VALUES ('KOF',%s,%s,%s,%s)", [(u, x["t"], x["result"] != "open", json.dumps(x)) for x in trades])
+
+
 async def scan_trades(key: str) -> list[dict]:
     if not _pool:
         return []

@@ -139,3 +139,53 @@ def test_replay_is_causal_and_deterministic():
     longer = kv.replay(bars + [bar(7, 8.5, 9, 8.4, 8.9)], 1, kv.KavachCfg(**CFG))
     assert longer[0][:len(a[0])] == a[0] and longer[1][:len(a[1])] == a[1]
     assert kv.replay([], 1) == ([], [])
+
+
+def test_flow_confirms_with_the_delta_of_three_candles_over_the_volume_whose_side_is_known():
+    def run(deltas, coverage=None):
+        bars = [{**b, "delta": d, "coverage": coverage} for b, d in zip(series(), deltas)]
+        [x] = kv.with_flow(bars, 1, kv.KavachCfg(**CFG))
+        return x["flow"], x["known"], x["ok"]
+    assert run([0, 0, 0, -30, -30, -30]) == (0.3, 100, True)        # a SELL with net selling of 90 in 300
+    assert run([0, 0, 0, -30, -30, -28]) == (0.29, 100, False)
+    assert run([-99, -99, -99, 30, 30, 30]) == (-0.3, 100, False)   # buyers were aggressive; older candles do not count
+    assert run([0, 0, 0, -20, -20, -20], 50) == (0.4, 50, True)     # half of the volume has no known side: 60 of 150
+    assert run([0, 0, 0, 0, 0, 0], 0) == (0.0, 0, False)
+
+
+def test_scan_flow_uses_earlier_days_and_closed_candles_and_never_reaches_the_traded_signals(monkeypatch):
+    import asyncio
+    from app import main
+    saved, seen, reads = {}, [], []
+    start = 1_800_000_000 // 86400 * 86400 - 19800
+    mk = lambda t: {**bar(t, 10, 11, 9, 10), "delta": 0, "coverage": 100}
+    async def load_ticks(sid, a, b, meta=False): reads.append(sid); return []
+    async def save(u, since, trades): saved[u] = (since, trades)
+    def flow(bars, tf, cfg):
+        seen.append(([b["t"] for b in bars], cfg.t_exit))
+        return [{"t": t, "side": 1, "entry": 100.0, "stop0": 99.0, "r": 1.0, "result": "open"} for t in (start - 600, start + 300)]
+    monkeypatch.setattr(main.db, "load_ticks", load_ticks)
+    monkeypatch.setattr(main.db, "save_flow_trades", save)
+    monkeypatch.setattr(main, "build_history", lambda *a: {"bars": [mk(start - 600)]})
+    monkeypatch.setattr(main.kavach, "with_flow", flow)
+    monkeypatch.setattr(main.time, "time", lambda: start + 700)     # the candle of start + 600 is still forming
+    monkeypatch.setattr(main, "_warm", {})
+    before = dict(main.SIGNALS)
+    rec = [{"day": f"2027-01-0{k}", "security_id": str(k), "underlying": "CRUDEOIL"} for k in (6, 5, 4, 3, 2)] + [{"day": "2027-01-05", "security_id": "x", "underlying": "NIFTY"}]
+    async def once():
+        await main.scan_flow("CRUDEOIL", start, await main.earlier_bars("CRUDEOIL", "2027-01-06", rec, main.OFConfig()), [mk(start + 300), mk(start + 600)])
+    for _ in range(2):
+        asyncio.run(once())
+    assert reads == ["3", "4", "5"]                                 # the last three sessions, oldest first, read once
+    assert seen[0] == ([start - 600] * 3 + [start + 300], 2320)
+    since, [x] = saved["CRUDEOIL"]                                  # only today's trade
+    assert since == start and x["t"] == start + 300 and x["u"] == "CRUDEOIL" and x["net"] < x["r"]
+    assert main.SIGNALS == before
+
+
+def test_tag_says_whether_our_signal_goes_with_the_kavach_trend():
+    up = [bar(i, 100 + i, 101 + i, 99 + i, 100.5 + i) for i in range(30)]
+    down = up + [bar(30 + i, 130 - 2 * i, 130.5 - 2 * i, 128 - 2 * i, 128.5 - 2 * i) for i in range(12)]
+    sigs = [{"t": 29, "side": 1}, {"t": 29, "side": -1}, {"t": 41, "side": -1}, {"t": 41, "side": 1}]
+    kv.tag(sigs, down)
+    assert [x["kavach"] for x in sigs] == [True, False, True, False]

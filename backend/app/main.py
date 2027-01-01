@@ -22,8 +22,9 @@ from .brokers.zerodha import KiteBroker
 from .chain import ChainRecorder, ist
 from .engine import Engine
 from .feed import dhan_feed, simulator
-from .orderflow import auction, footprint
+from .orderflow import auction, footprint, kavach
 from .news import collector as news_collector, rules as news_rules
+from .orderflow.report import cost_r
 from .orderflow.signals import OFConfig
 from .recorder import Recorder, build_history
 from .verify import compare
@@ -403,7 +404,8 @@ async def scan_signals():
     day = ist(time.time()).strftime("%Y-%m-%d")
     start = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() - 19800
     cfg, tf = OFConfig(**settings.of), settings.timeframe_sec
-    for d in [d for d in await db.recorded_days() if d["day"] == day]:
+    recorded, today = await db.recorded_days(), []
+    for d in [d for d in recorded if d["day"] == day]:
         u = d["underlying"]
         row = settings.row_size if u == settings.underlying else ROWS[u]
         ticks = await db.load_ticks(d["security_id"], start, start + 86400, meta=footprint.STRICT)
@@ -427,6 +429,9 @@ async def scan_signals():
             elif advisor.ENABLED and (d["security_id"], x["t"]) not in _queued:  # new signal: ask the local model once
                 _queued.add((d["security_id"], x["t"]))
                 ADVICE_Q.put_nowait((u, d["security_id"], x, [b for b in h["bars"] if b["t"] <= x["t"]][-40:]))  # the continuation rules look back 6 candles and a median
+        b5 = h["bars"] if tf == FLOW_TF else (await asyncio.to_thread(build_history, ticks, FLOW_TF, row, cfg.imb_ratio, cfg.min_level_vol))["bars"]
+        if tf == FLOW_TF:
+            kavach.tag(sigs, await earlier_bars(u, day, recorded, cfg) + b5)   # information only: nothing that trades reads it
         SIGNALS[u] = {"security_id": d["security_id"], "symbol": d["symbol"], "row": row, "signals": sigs, "provisional": prov}
         for x in sigs:
             for k, w in enumerate(x.get("warn", [])):
@@ -436,6 +441,34 @@ async def scan_signals():
             if (u, x["t"]) not in _announced:
                 _announced.add((u, x["t"]))
                 print(f"signal {u} {'BUY' if x['side'] > 0 else 'SELL'} {x['setup']} @ {x['entry']}", flush=True)
+        if u != "SENSEX":   # its future trades too thinly for the delta of three candles to mean much
+            today.append((u, b5))
+    for u, bars in today:   # last, so that it can never hold up the signals above
+        await scan_flow(u, start, await earlier_bars(u, day, recorded, cfg), bars)
+
+
+# ---- KAVACH + orderflow: watched on paper only. It is kept out of SIGNALS, which is what the option trades and the advisor read. ----
+FLOW_TF = 300                       # the only candle size it was tested on
+_warm: dict[str, tuple] = {}        # underlying -> (day, candles of the sessions before it)
+
+
+async def earlier_bars(u: str, day: str, recorded: list[dict], cfg: OFConfig) -> list[dict]:
+    """The three sessions before `day`: KAVACH's trend and ATR carry over from them. Read once a day."""
+    if _warm.get(u, ("",))[0] != day:
+        old = []
+        for d in sorted((d for d in recorded if d["underlying"] == u and d["day"] < day), key=lambda d: d["day"])[-3:]:
+            t0 = datetime.strptime(d["day"], "%Y-%m-%d").replace(tzinfo=timezone.utc).timestamp() - 19800
+            ticks = await db.load_ticks(d["security_id"], t0, t0 + 86400, meta=footprint.STRICT)
+            old += (await asyncio.to_thread(build_history, ticks, FLOW_TF, ROWS[u], cfg.imb_ratio, cfg.min_level_vol))["bars"]
+        _warm[u] = (day, [{k: b.get(k) for k in ("t", "o", "h", "l", "c", "volume", "delta", "coverage")} for b in old])
+    return _warm[u][1]
+
+
+async def scan_flow(u: str, start: float, earlier: list[dict], bars: list[dict]):
+    closed = [b for b in bars if b["t"] + FLOW_TF <= time.time()]
+    hours = kavach.MCX_HOURS if u in auction.TRAIL_MARKETS else {}
+    trades = await asyncio.to_thread(kavach.with_flow, earlier + closed, FLOW_TF, kavach.KavachCfg(**hours))
+    await db.save_flow_trades(u, start, [{**x, "u": u, "net": round(x["r"] - cost_r(x, u), 2)} for x in trades if x["t"] >= start])
 
 
 async def scan_loop():
@@ -517,6 +550,11 @@ async def news_feeds(s: dict = Depends(session)):
 @app.get("/api/signals")
 async def get_signals(s: dict = Depends(session)):
     return SIGNALS
+
+
+@app.get("/api/signals/kavach")
+async def get_flow_trades(s: dict = Depends(session)):
+    return await db.scan_trades("KOF")
 
 
 # ---- automatic start at 09:00 IST (paper mode only) -------------------

@@ -372,7 +372,7 @@ const aiCell = (a, side) => {
 const ptMark = (hit, pt) => hit ? '<b class="buy">✓</b>' : pt.stopped ? '<b class="sell">✗</b>' : '<span class="hint">…</span>';
 const ptCell = x => x.pt ? `<td title="Point targets from the entry. ✓ reached before the strategy stop, ✗ stopped first, … still open">T1 ${fmt(x.pt.t1)} ${ptMark(x.pt.hit1, x.pt)}${x.pt.t2 ? `<br>T2 ${fmt(x.pt.t2)} ${ptMark(x.pt.hit2, x.pt)}` : ''}</td>` : `<td>${fmt(x.target)}</td>`;
 const signalRows = list => `<table><tr><th>Time</th>${list[0]?.u ? '<th>Market</th>' : ''}<th>Signal</th><th>Setup</th><th>Entry</th><th>Stop</th><th>Target</th><th>Result</th><th>Rule verdict</th><th>AI answer</th></tr>${list.slice().reverse().map(x =>
-  `<tr><td>${new Date(x.t * 1000).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' })}</td>${x.u ? `<td>${x.u}</td>` : ''}<td class="${x.side > 0 ? 'buy' : 'sell'}"><b>${x.side > 0 ? 'BUY' : 'SELL'}</b></td><td>${x.setup}</td><td>${fmt(x.entry)}</td><td${x.stop0 != null && x.stop !== x.stop0 ? ` title="Started at ${fmt(x.stop0)}"` : ''}>${fmt(x.stop)}${x.stop0 != null && x.stop !== x.stop0 ? ' <span class="hint">trailing</span>' : ''}</td>${ptCell(x)}<td class="${x.r >= 0 ? 'buy' : 'sell'}">${x.result} ${x.r > 0 ? '+' : ''}${x.r}R${x.warn?.length && x.result === 'open' ? `<br><span class="sell" title="${esc(x.warn.map(w => istTime(w.t + 300) + ' ' + w.why + ' (' + w.r + 'R)').join('\n'))}">⚠ ${esc(x.warn[x.warn.length - 1].why)}</span>` : ''}</td>${aiCell(x.ai, x.side)}</tr>`).join('')}</table>`;
+  `<tr><td>${new Date(x.t * 1000).toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' })}</td>${x.u ? `<td>${x.u}</td>` : ''}<td class="${x.side > 0 ? 'buy' : 'sell'}"><b>${x.side > 0 ? 'BUY' : 'SELL'}</b></td><td>${x.setup}${x.kavach == null ? '' : `<br><span class="${x.kavach ? 'hint' : 'sell'}" title="KAVACH trend at the signal candle. Information only: it does not block or place a trade.">KAVACH ${x.kavach ? 'agrees' : 'against'}</span>`}</td><td>${fmt(x.entry)}</td><td${x.stop0 != null && x.stop !== x.stop0 ? ` title="Started at ${fmt(x.stop0)}"` : ''}>${fmt(x.stop)}${x.stop0 != null && x.stop !== x.stop0 ? ' <span class="hint">trailing</span>' : ''}</td>${ptCell(x)}<td class="${x.r >= 0 ? 'buy' : 'sell'}">${x.result} ${x.r > 0 ? '+' : ''}${x.r}R${x.warn?.length && x.result === 'open' ? `<br><span class="sell" title="${esc(x.warn.map(w => istTime(w.t + 300) + ' ' + w.why + ' (' + w.r + 'R)').join('\n'))}">⚠ ${esc(x.warn[x.warn.length - 1].why)}</span>` : ''}</td>${aiCell(x.ai, x.side)}</tr>`).join('')}</table>`;
 const profileText = p => `POC ${fmt(p.poc)} · VAH ${fmt(p.vah)} · VAL ${fmt(p.val)}`;
 /* histogram against the right edge (rows inside the value area darker) + POC / VAH / VAL lines */
 const valueLevels = (p, step) => [['VAH', p.vah, '#7c3aed'], ['POC', p.poc + step / 2, '#d97706'], ['VAL', p.val, '#7c3aed']];
@@ -562,6 +562,7 @@ async function historyView() {
   <div class="card" style="margin-bottom:16px"><h3>Price (OHLC), volume and volume profile · click a candle to move the footprint there · <span style="color:#9c27b0">⚡</span> click for news</h3><canvas id="hc" height="300"></canvas><div class="hint mono" id="hinfo"></div></div>
   <div class="card" style="margin-bottom:16px"><h3>Auction strategy signals for this day</h3><div class="hint" id="hsig"></div>
     <h3 style="margin-top:16px">Alerts · all markets, checked in the background (no orders placed)</h3><div id="sig" class="hint" style="overflow:auto;max-height:240px">No signal yet today.</div></div>
+  <div class="card" style="margin-bottom:16px"><h3>KAVACH + orderflow · Nifty, Bank Nifty, crude, natural gas · 5-minute candles (paper only, no orders placed)</h3><div id="kof" class="hint" style="overflow:auto;max-height:300px">No signal yet.</div></div>
   <div class="card" style="margin-bottom:16px"><h3>Option trades on signals</h3><div id="opt" class="hint" style="overflow:auto;max-height:300px">None yet. Switch a market on in Settings.</div></div>
   <div class="card"><h3>Recorder</h3><div id="rec" class="hint">…</div></div>`;
   wireFp(drawHistory);
@@ -592,7 +593,7 @@ async function historyView() {
       r.instruments.map(i => `<div>${esc(i.symbol)}: ${fmt(i.ticks, 0)} trades since restart${i.last ? ' · last ' + istTime(i.last) : ''}</div>`).join('') +
       r.chain.underlyings.map(i => `<div>${i.underlying} option chain${i.expiry ? ' (' + i.expiry + ')' : ''}: ${i.snapshots} snapshots since restart${i.last ? ' · last ' + istTime(i.last) : ' · records 09:15–15:30'}</div>`).join('') +
       (r.chain.detail ? `<div class="sell">option chain: ${esc(r.chain.detail)}</div>` : '');
-    hist.days = await api('/history/days'); fillDays(); loadHistory(); loadOptionTrades().catch(() => {});
+    hist.days = await api('/history/days'); fillDays(); loadHistory(); loadOptionTrades().catch(() => {}); loadKavachFlow().catch(() => {});
   } catch (e) { $('#herr').textContent = e.message; }
 }
 
@@ -658,6 +659,13 @@ async function loadOptionTrades() {
     return `<tr title="${esc(t.log.map(l => hhmm(l[0]) + ' ' + l[1]).join('\n'))}"><td>${hhmm(t.t)}</td><td>${t.u}</td><td class="${t.mode === 'live' ? 'sell' : ''}">${t.mode}</td><td>${esc(t.symbol)} ×${t.qty}</td><td>${fmt(t.limit)}</td><td>${t.fill != null ? fmt(t.fill) : ''}</td><td>${open || t.state === 'pending' ? fmt(t.last) : ''}</td><td>${t.locked ? fmt(t.sl) + ' <span class="hint">cost</span>' : ''}</td><td>${t.exit != null ? fmt(t.exit) : ''}</td><td class="${pnl >= 0 ? 'buy' : 'sell'}">${pnl != null ? fmt(pnl, 0) : ''}</td><td>${esc(t.state)}${t.exit_reason ? ' · ' + esc(t.exit_reason) : ''}${t.note ? `<br><span class="hint">${esc(t.note)}</span>` : ''}</td></tr>`;
   }).join('')}</table>` : 'None yet. Switch a market on in Settings.');
 }
+async function loadKavachFlow() {  // KAVACH signals that the order flow confirms; the unconfirmed ones only appear in the comparison line
+  const all = await api('/signals/kavach'), el = $('#kof'); if (!el) return;
+  const ok = all.filter(x => x.ok), sum = l => { const d = l.filter(x => x.result !== 'open'); return d.length ? `${d.length} closed, average ${fmt(d.reduce((a, x) => a + x.net, 0) / d.length)}R` : 'none closed yet'; };
+  el.innerHTML = `<div>A KAVACH breakout where net delta of the last 3 candles is at least 30% of the known volume on the same side. R is after estimated costs.<br>So far: confirmed ${sum(ok)} · KAVACH without confirmation ${sum(all.filter(x => !x.ok))}</div>` +
+    (ok.length ? `<table><tr><th>Candle</th><th>Market</th><th>Signal</th><th>Entry</th><th>Stop</th><th>Delta</th><th>Known volume</th><th>Result</th></tr>${ok.slice(0, 40).map(x =>
+      `<tr><td>${new Date(x.t * 1000).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit', hour12: false, timeZone: 'Asia/Kolkata' })}</td><td>${x.u}</td><td class="${x.side > 0 ? 'buy' : 'sell'}"><b>${x.side > 0 ? 'BUY' : 'SELL'}</b></td><td>${fmt(x.entry)}</td><td>${fmt(x.stop)}</td><td>${Math.round(x.flow * 100)}%</td><td>${x.known}%</td><td class="${x.net >= 0 ? 'buy' : 'sell'}">${esc(x.exit || 'open')} ${x.net > 0 ? '+' : ''}${fmt(x.net)}R</td></tr>`).join('')}</table>` : '<div>No confirmed signal yet.</div>');
+}
 const istDay = () => new Date(Date.now() + 19800000).toISOString().slice(0, 10);
 let liveN = 0;
 setInterval(async () => {  // live: re-read today's recorded bars, the all-market alerts and (every minute) the list of days
@@ -666,6 +674,7 @@ setInterval(async () => {  // live: re-read today's recorded bars, the all-marke
     if (++liveN % 12 === 0) { hist.days = await api('/history/days'); hist.fillDays(); }
     if ($('#hd').value === istDay()) await loadHistory(true);
     await loadOptionTrades();
+    if (liveN % 6 === 0) await loadKavachFlow();
     const sigs = await api('/signals');
     const all = Object.entries(sigs).flatMap(([u, v]) => v.signals.map(x => ({ ...x, u }))).sort((a, b) => a.t - b.t).slice(-15);
     if ($('#sig') && all.length) $('#sig').innerHTML = signalRows(all);

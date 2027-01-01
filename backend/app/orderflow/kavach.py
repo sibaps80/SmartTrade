@@ -187,3 +187,30 @@ def replay(bars: list[dict], tf: int = 300, cfg: KavachCfg | None = None) -> tup
         trade["r"] = round(trade["pts"] / risk, 2) if risk else 0.0
         trades.append(trade)
     return signals, trades
+
+
+# ---- KAVACH + orderflow: the trend signal, confirmed by who was aggressive ----
+FLOW_BARS, FLOW_MIN = 3, 0.30   # the signal candle and the two before it: net delta on the trade's side, as a share of the volume whose side is known
+MCX_HOURS = {"t_start": 900, "t_last": 2300, "t_exit": 2320}
+
+
+def with_flow(bars: list[dict], tf: int, cfg: KavachCfg) -> list[dict]:
+    """replay()'s trades, each with "flow" (see above), "known" (% of that volume with a known side) and "ok" (flow confirms it).
+    An unconfirmed trade still counts as KAVACH's position: the opposite signal that ends a confirmed trade needs no confirmation."""
+    at = {b["t"]: i for i, b in enumerate(bars)}
+    trades = replay(bars, tf, cfg)[1]
+    for x in trades:
+        w = bars[max(0, at[x["t"]] - FLOW_BARS + 1):at[x["t"]] + 1]
+        vol = sum(b["volume"] for b in w)
+        known = sum(b["volume"] * (100 if b.get("coverage") is None else b["coverage"]) / 100 for b in w)
+        flow = x["side"] * sum(b["delta"] for b in w) / max(1, known)
+        x.update(flow=round(flow, 2), known=round(100 * known / max(1, vol)), ok=flow >= FLOW_MIN)
+    return trades
+
+
+def tag(sigs: list[dict], bars: list[dict]):
+    """Marks each of our own signals with "kavach": True when KAVACH's trend at the signal candle points the same way, else False."""
+    cfg = KavachCfg()
+    trend = {b["t"]: -d for b, d in zip(bars, supertrend(bars, cfg.st_mult, cfg.st_len)[1])}
+    for x in sigs:
+        x["kavach"] = trend[x["t"]] == x["side"]
