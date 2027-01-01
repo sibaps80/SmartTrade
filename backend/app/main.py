@@ -667,7 +667,7 @@ async def scan_trades(s: dict = Depends(session)):
 async def scan_start(s: dict = Depends(session)):
     if not s["dhan"]:
         raise HTTPException(400, "Dhan login required to scan")
-    if not scanner.start(s["dhan"]["token"]):
+    if not scanner.start(s["dhan"]):
         raise HTTPException(409, "a scan is already running")
     return scanner.STATE[scanner.KEY]
 

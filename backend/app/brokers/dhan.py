@@ -116,6 +116,20 @@ async def ltp(client_id: str, token: str, pairs) -> dict:
     return out
 
 
+async def day_quotes(client_id: str, token: str, segment: str, sids: list[str]) -> dict:
+    """Security id -> its latest quote (last_price, last_trade_time, ohlc of the day), up to 1000 in one request. Shares the quote limit with ltp."""
+    global _last_quote
+    async with _quote_lock:
+        await asyncio.sleep(max(0.0, _last_quote + QUOTE_GAP - time.monotonic()))
+        try:
+            async with httpx.AsyncClient(timeout=30) as c:
+                r = await c.post(f"{BASE}/marketfeed/quote", headers={**headers(token), "client-id": client_id}, json={segment: [int(x) for x in sids]})
+        finally:
+            _last_quote = time.monotonic()
+    r.raise_for_status()
+    return (r.json().get("data") or {}).get(segment) or {}
+
+
 async def place(client_id: str, token: str, seg: str, sid: str, side: str, qty: int, otype: str, price: float = 0.0, trigger: float = 0.0, tag: str = "") -> str:
     """One INTRADAY order; otype LIMIT | MARKET | STOP_LOSS_MARKET. Returns the order id."""
     body = {"dhanClientId": client_id, "correlationId": tag[:25], "transactionType": side, "exchangeSegment": seg, "productType": "INTRADAY",

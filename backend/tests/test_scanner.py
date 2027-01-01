@@ -107,28 +107,22 @@ def test_too_little_history_gives_nothing():
     assert all(scanner.analyse(cands(n)) is None for n in (0, 1, 20, 30))
 
 
-def serve(monkeypatch, daily, hourly):
-    """daily: (day, close); hourly: (time, open, high, low, close)"""
-    def reply(rows):
-        async def f(*a):
-            return dict(zip(("timestamp", "open", "high", "low", "close"), map(list, zip(*[(ts(t), *x) for t, *x in rows])))) if rows else {}
-        return f
-    monkeypatch.setattr(scanner.dhan_api, "daily_history", reply([(d, c, c, c, c) for d, c in daily]))
-    monkeypatch.setattr(scanner.dhan_api, "intraday_history", reply(hourly))
-    monkeypatch.setattr(scanner, "GAP", 0)
-
-
-def test_daily_uses_todays_close_only_after_the_session(monkeypatch):
-    get = lambda at: asyncio.run(scanner.candles("t", "1", ts(at)))
+def test_todays_candle_comes_from_the_quote_only_after_the_session(monkeypatch):
     day = lambda d, c: (ts(d), c, c, c, c)
-    serve(monkeypatch, [("2026-12-30", 1.0), ("2026-12-31", 2.0)], [("2027-01-01 14:15", 3.0, 9.0, 2.5, 3.5), ("2027-01-01 15:15", 3.5, 5.0, 1.5, 4.0)])
-    assert get("2027-01-01 13:00") == ([day("2026-12-30", 1.0), day("2026-12-31", 2.0)], False)
-    cs, prov = get("2027-01-01 16:00")
-    assert cs[-1] == (ts("2027-01-01"), 3.0, 9.0, 1.5, 4.0) and len(cs) == 3 and prov
-    serve(monkeypatch, [("2026-12-31", 2.0)], [])                                      # a holiday: nothing traded today
-    assert get("2027-01-01 16:00") == ([day("2026-12-31", 2.0)], False)
-    serve(monkeypatch, [("2026-12-31", 2.0), ("2027-01-01", 5.0)], [("2027-01-01 15:15", 4.0, 4.0, 4.0, 4.0)])   # the official candle is there: use it
-    assert get("2027-01-01 20:00") == ([day("2026-12-31", 2.0), day("2027-01-01", 5.0)], False)
+    def serve(*rows):
+        async def f(*a):
+            return dict(zip(("timestamp", "open", "high", "low", "close"), map(list, zip(*rows))))
+        monkeypatch.setattr(scanner.dhan_api, "daily_history", f)
+    monkeypatch.setattr(scanner, "GAP", 0)
+    q = {"last_price": 4.0, "last_trade_time": "01/01/2027 15:59:59", "ohlc": {"open": 3.0, "high": 9.0, "low": 1.5, "close": 2.0}}
+    get = lambda at, quote=q: asyncio.run(scanner.candles("t", "1", ts(at), quote))
+    old = [day("2026-12-30", 1.0), day("2026-12-31", 2.0)]
+    serve(*old)
+    assert get("2027-01-01 13:00") == (old, False)
+    assert get("2027-01-01 16:00") == (old + [(ts("2027-01-01"), 3.0, 9.0, 1.5, 4.0)], True)
+    assert get("2027-01-04 16:00") == (old, False) and get("2027-01-01 16:00", None) == (old, False)      # a holiday: the last trade is from another day
+    serve(*old, day("2027-01-01", 5.0))                                                                 # the official candle is there: use it
+    assert get("2027-01-01 20:00") == (old + [day("2027-01-01", 5.0)], False)
 
 
 def scan(monkeypatch, answers, prov=False, kept=()):
@@ -136,7 +130,9 @@ def scan(monkeypatch, answers, prov=False, kept=()):
     saved, traded = [], []
     async def stocks():
         return [{"symbol": k, "sid": k} for k in answers]
-    async def candles(token, sid, now):
+    async def quotes(client_id, token, segment, sids):
+        return {}
+    async def candles(token, sid, now, quote):
         a = answers[sid].pop(0)
         if isinstance(a, int):
             req = httpx.Request("POST", "http://x")
@@ -151,11 +147,12 @@ def scan(monkeypatch, answers, prov=False, kept=()):
         return list(kept)
     monkeypatch.setattr(instruments, "fno_stocks", stocks)
     monkeypatch.setattr(scanner, "candles", candles)
+    monkeypatch.setattr(scanner.dhan_api, "day_quotes", quotes)
     monkeypatch.setattr(scanner.asyncio, "sleep", nosleep)
     monkeypatch.setattr(scanner.db, "save_scan", save)
     monkeypatch.setattr(scanner.db, "scan_trades", load)
     async def go():
-        assert scanner.start("t") and not scanner.start("t")     # one scan at a time
+        assert scanner.start({"client_id": "c", "token": "t"}) and not scanner.start({})     # one scan at a time
         await scanner._task
         return scanner.STATE[scanner.KEY], saved, traded
     return asyncio.run(go())
@@ -171,7 +168,8 @@ def test_a_scan_reports_every_stock_and_asks_again_for_failures(monkeypatch):
     assert {e["t"] for e in saved if e["provisional"]} == {n - 1} and len(saved) > 2     # only today's close is provisional, not the earlier entries
     last = traded[-1]["t"]
     assert {x["symbol"] for x in traded} == {"A", "RETRY"} and traded[-1]["state"] in ("WAIT", "OPEN")
-    for answers, why in (({"A": [401]}, "log in again"), ({"A": [500, 500]}, "no stock")):     # a failed scan keeps the last good result and saves nothing
+    for answers, why in (({"A": [401]}, "log in again"), ({"A": [500, 500]}, "no stock"),
+                         ({"A": [cands(n)], **{f"X{i}": [400] for i in range(12)}}, "refused 10 stocks in a row")):     # a failed scan keeps the last good result and saves nothing
         bad, saved, _ = scan(monkeypatch, answers)
         assert why in bad["error"] and bad["rows"] == r["rows"] and bad["ok"] == r["ok"] and not saved
     _, _, traded = scan(monkeypatch, {"A": [cands(n)]}, kept=[{"symbol": "A", "final": True, "exit_t": last}, {"symbol": "A", "final": False, "exit_t": None}])

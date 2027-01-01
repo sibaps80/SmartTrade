@@ -162,6 +162,7 @@ async function scannerView() {
     const show = $('#sst').value, q = $('#sq').value.trim().toUpperCase(), busy = r && !r.finished, rows = r?.rows || [];
     const mine = x => x.symbol.includes(q) && ($('#sgrp').value !== 'my' || MY_STOCKS.includes(x.symbol));
     $('#srun').disabled = !!busy;
+    $('#srun').textContent = busy ? 'Scanning…' : 'Scan now';
     $('#scerr').textContent = r?.error || '';
     const fresh = x => x.status !== 'ENTRY' || x.t === r.candle, n = s => rows.filter(x => x.status === s && fresh(x)).length;
     $('#sinfo').innerHTML = (busy ? `Scanning… ${r.done} of ${r.total || '?'} stocks. ` : '') + (!rows.length ? (busy ? '' : 'Not scanned yet.') :

@@ -29,6 +29,7 @@ from .indicators import ema, rsi, wma
 IST, DAY = 19800, 86400
 CLOSE = 15 * 3600 + 40 * 60      # IST second of the day when the day's candles are final (session and closing auction over)
 GAP = 0.25                       # seconds between requests: Dhan allows 5 data requests a second
+GIVE_UP = 10                     # stocks refused in a row: Dhan is refusing everything (it answers 400 when asked too much), so stop and try later
 PAUSE = 30                       # seconds before the stocks that failed are asked for again
 LOOKBACK = 300                   # calendar days of candles
 RECENT = 35                      # candles looked back for entries, so days missed while the app was down are filled in later
@@ -106,26 +107,22 @@ def _today(now: float) -> float:
     return (now + IST) // DAY * DAY - IST
 
 
-async def candles(token: str, sid: str, now: float) -> tuple[list[tuple], bool]:
-    """([(time, open, high, low, close)] of closed daily candles, provisional). Dhan's daily candles end with the previous day: once the session is over, today's candle is
-    put together from the hourly ones. Its close is the last trade, not the official closing price, so it is marked provisional."""
+async def candles(token: str, sid: str, now: float, quote: dict | None) -> tuple[list[tuple], bool]:
+    """([(time, open, high, low, close)] of closed daily candles, provisional). Dhan's daily candles end with the previous day: once the session is over, today's
+    candle is taken from the stock's quote. Its close is the last price, which can still differ from the official one, so it is marked provisional."""
     day = lambda t: time.strftime("%Y-%m-%d", time.gmtime(t + IST))
-    pairs = lambda r: list(zip(*(r.get(k, []) for k in ("timestamp", "open", "high", "low", "close"))))
     await asyncio.sleep(GAP)
-    out = pairs(await dhan_api.daily_history(token, sid, "NSE_EQ", "EQUITY", day(now - LOOKBACK * DAY), day(now + DAY)))
+    r = await dhan_api.daily_history(token, sid, "NSE_EQ", "EQUITY", day(now - LOOKBACK * DAY), day(now + DAY))
+    out = list(zip(*(r.get(k, []) for k in ("timestamp", "open", "high", "low", "close"))))
     if (now + IST) % DAY < CLOSE:
         return [x for x in out if x[0] < _today(now)], False
-    if out and out[-1][0] < _today(now):
-        await asyncio.sleep(GAP)
-        hours = pairs(await dhan_api.intraday_history("", token, sid, "NSE_EQ", "EQUITY", 60, f"{day(now)} 09:15:00", f"{day(now)} 23:59:00"))
-        today = [x for x in hours if x[0] >= _today(now)]   # empty on a holiday
-        if today:
-            _, o, h, l, c = zip(*today)
-            return out + [(_today(now), o[0], max(h), min(l), c[-1])], True
+    if out and out[-1][0] < _today(now) and quote and quote["last_trade_time"].startswith(time.strftime("%d/%m/%Y", time.gmtime(now + IST))):   # not on a holiday
+        q = quote["ohlc"]
+        return out + [(_today(now), q["open"], q["high"], q["low"], quote["last_price"])], True
     return out, False
 
 
-async def _scan(token: str, st: dict):
+async def _scan(login: dict, st: dict):
     try:
         todo = await instruments.fno_stocks()
         st["total"] = len(todo)
@@ -134,11 +131,15 @@ async def _scan(token: str, st: dict):
         for x in await db.scan_trades(KEY):
             if x["final"]:
                 after[x["symbol"]] = max(after.get(x["symbol"], 0), x["exit_t"])
+        quotes = {}
+        if (st["started"] + IST) % DAY >= CLOSE:
+            quotes = await dhan_api.day_quotes(login["client_id"], login["token"], "NSE_EQ", [s["sid"] for s in todo])
+        refused = 0
         for last in (False, True):        # the second round asks again for the stocks that failed in the first
             failed = []
             for s in todo:
                 try:
-                    cs, prov = await candles(token, s["sid"], st["started"])
+                    cs, prov = await candles(login["token"], s["sid"], st["started"], quotes.get(s["sid"]))
                     if not cs:
                         raise RuntimeError("no candles")
                     provisional = provisional or prov
@@ -148,11 +149,16 @@ async def _scan(token: str, st: dict):
                         entries += [{"symbol": s["symbol"], **e, "provisional": prov and e["t"] == cs[-1][0]} for e in res[1]]
                         trades += [{"symbol": s["symbol"], **x} for x in paper(cs, res[2], after.get(s["symbol"], PAPER_FROM), prov)]
                     st["done"] += 1
+                    refused = 0
                 except Exception as e:  # noqa: BLE001  one stock without data must not stop the scan
-                    code = e.response.status_code if isinstance(e, httpx.HTTPStatusError) else type(e).__name__
+                    http = isinstance(e, httpx.HTTPStatusError)
+                    code = e.response.status_code if http else type(e).__name__
                     if code in (401, 403):
                         raise RuntimeError(f"Dhan refused the request ({code}): log in again or check the Data API subscription")
                     failed.append((s, code))
+                    refused = refused + 1 if http else 0
+                    if refused == GIVE_UP:
+                        raise RuntimeError(f"Dhan refused {GIVE_UP} stocks in a row ({code} {e.response.text[:100]}): trying again in {RETRY // 60} minutes")
             if not failed or last:
                 break
             print(f"scanner: trying {len(failed)} stocks again:", *(f"{s['symbol']} ({code})" for s, code in failed[:5]), flush=True)
@@ -176,14 +182,14 @@ async def _scan(token: str, st: dict):
         print("scanner save:", type(e).__name__, e, flush=True)
 
 
-def start(token: str) -> bool:
+def start(login: dict) -> bool:
     """Starts a scan in the background; False when one is already running. The previous result stays on show until this one is complete."""
     global _task
     if _task and not _task.done():
         return False
     old = STATE.get(KEY) or {"rows": [], "candle": None, "provisional": False, "ok": 0, "scanned": None}
     STATE[KEY] = {**old, "started": time.time(), "finished": None, "total": 0, "done": 0, "failed": [], "error": None}
-    _task = asyncio.create_task(_scan(token, STATE[KEY]))
+    _task = asyncio.create_task(_scan(login, STATE[KEY]))
     return True
 
 
@@ -208,7 +214,7 @@ async def loop():
         try:
             login = tokenstore.load()
             if login and due(time.time()):
-                start(login["token"])
+                start(login)
         except Exception as e:  # noqa: BLE001
             print("scanner:", type(e).__name__, e, flush=True)
         await asyncio.sleep(20)
